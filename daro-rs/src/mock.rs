@@ -6,44 +6,66 @@ use std::sync::LazyLock;
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum DbKind {
     MySql,
+    /// MariaDB：与 MySQL 同一套客户端协议，方言细节（表空间、版本串、DDL）另有分叉。
+    MariaDb,
     PostgreSql,
     SqlServer,
     SQLite,
     Access,
     MongoDb,
     Redis,
+    ClickHouse,
+    Oracle,
+    Snowflake,
 }
 
 impl DbKind {
     pub fn label(self) -> &'static str {
         match self {
             DbKind::MySql => "MySQL",
+            DbKind::MariaDb => "MariaDB",
             DbKind::PostgreSql => "PostgreSQL",
             DbKind::SqlServer => "SQL Server",
             DbKind::SQLite => "SQLite",
             DbKind::Access => "Access",
             DbKind::MongoDb => "MongoDB",
             DbKind::Redis => "Redis",
+            DbKind::ClickHouse => "ClickHouse",
+            DbKind::Oracle => "Oracle",
+            DbKind::Snowflake => "Snowflake",
         }
+    }
+
+    /// MySQL 协议家族：驱动层、引用符、分页、目录查询全部同款，只有方言细节分叉。
+    pub fn is_mysql_flavor(self) -> bool {
+        matches!(self, DbKind::MySql | DbKind::MariaDb)
     }
 
     pub fn default_port(self) -> u16 {
         match self {
-            DbKind::MySql => 3306,
+            DbKind::MySql | DbKind::MariaDb => 3306,
             DbKind::PostgreSql => 5432,
             DbKind::SqlServer => 1433,
             DbKind::SQLite | DbKind::Access => 0,
             DbKind::MongoDb => 27017,
             DbKind::Redis => 6379,
+            // ClickHouse 的 HTTP 口；原生 TCP 口（9000）本驱动不用
+            DbKind::ClickHouse => 8123,
+            // Oracle 的监听口；Snowflake 只有 HTTPS 的 SQL API
+            DbKind::Oracle => 1521,
+            DbKind::Snowflake => 443,
         }
     }
 
     pub fn default_user(self) -> &'static str {
         match self {
-            DbKind::MySql => "root",
+            DbKind::MySql | DbKind::MariaDb => "root",
             DbKind::PostgreSql => "postgres",
             DbKind::SqlServer => "sa",
             DbKind::SQLite | DbKind::Access | DbKind::MongoDb | DbKind::Redis => "",
+            DbKind::ClickHouse => "default",
+            // Oracle 没有装完即可用的通用账号，留空由用户填
+            DbKind::Oracle | DbKind::Snowflake => "",
         }
     }
 }
@@ -57,10 +79,13 @@ pub struct Connection {
     pub port: u16,
     pub database: String,
     pub user: String,
-    /// 密码仅存在于内存：daro-rs 还没有落盘凭据的存储层，
-    /// 接入驱动前也没有读取方，先随连接一起带着
-    #[allow(dead_code)]
+    /// 口令在界面上的当前值。运行期驱动参数从这里取；是否落盘由
+    /// [Connection::save_password] 决定（见 `DaroApp::save`）。
     pub password: String,
+    /// 对话框里的「保存密码」：取消勾选后口令只活在本次运行，写 connections.json
+    /// 前抹掉，下次连接重新问一遍。旧存档没这个字段，按已保存处理。
+    #[serde(default = "default_true")]
+    pub save_password: bool,
     pub group: String,
     pub connected: bool,
     /// 这条连接只提供**演示数据**，不去连真库。
@@ -72,6 +97,68 @@ pub struct Connection {
     /// 用户自己新建的连接恒为 false（连真库）；这个标记可以在连接对话框里改。
     #[serde(default)]
     pub demo: bool,
+    /// Snowflake 专属参数（其它引擎恒为 `None`，旧 connections.json 缺字段按 `None` 读）。
+    ///
+    /// Snowflake 的 SQL API 不认用户名 + 口令，且查询必须先有一个运行中的计算仓库，
+    /// 这两件事在 `host` / `port` / `user` / `database` 四个通用字段里放不下，
+    /// 单独开一节；私钥只存路径，密钥内容不进配置文件。
+    #[serde(default)]
+    pub snowflake: Option<SnowflakeOpts>,
+    /// Oracle 专属参数（其它引擎恒为 `None`，旧 connections.json 缺字段按 `None` 读）。
+    ///
+    /// 监听器按服务名注册是 10g 之后的常规做法，但老库（11g XE、装了静态
+    /// REGISTER 的实例）只认 SID，登录串写法不同，通用字段里放不下这个区别。
+    #[serde(default)]
+    pub oracle: Option<OracleOpts>,
+}
+
+/// Oracle 的登录寻址方式。
+#[derive(Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct OracleOpts {
+    /// true = 「初始数据库」栏按 SID 连，false = 按服务名（默认）
+    pub sid: bool,
+}
+
+/// Snowflake 的连接方式。
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SfAuth {
+    /// 用 PKCS#8 私钥现签一个 JWT（官方推荐，也是 SQL API 的口令替代方案）
+    KeyPair,
+    /// 直接贴一个现成的令牌（OAuth 访问令牌或 PAT），daro 不做 OAuth 授权流程
+    Token,
+}
+
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SnowflakeOpts {
+    pub auth: SfAuth,
+    /// 未加密 PKCS#8 私钥（`.p8` / `.pem`）的本机路径，仅 `SfAuth::KeyPair` 用
+    pub key_path: String,
+    /// 计算仓库：留空则只有 `SHOW` 类目录查询能跑，`SELECT` 会被服务端拒
+    pub warehouse: String,
+    /// 会话角色，留空用用户的默认角色
+    pub role: String,
+}
+
+impl Default for SnowflakeOpts {
+    fn default() -> Self {
+        Self {
+            auth: auth_default(),
+            key_path: String::new(),
+            warehouse: String::new(),
+            role: String::new(),
+        }
+    }
+}
+
+/// `SfAuth::default()` 要能被 serde 的 `#[serde(default)]` 找到，故留个具名函数。
+fn auth_default() -> SfAuth {
+    SfAuth::KeyPair
+}
+
+/// `save_password` 的存档缺省：这个开关之前不存在，旧 connections.json 里的
+/// 连接都已存口令。
+fn default_true() -> bool {
+    true
 }
 
 impl Connection {
@@ -95,9 +182,12 @@ impl Connection {
             database: database.into(),
             user: user.into(),
             password: password.into(),
+            save_password: true,
             group: group.into(),
             connected,
             demo: false,
+            snowflake: None,
+            oracle: None,
         }
     }
 
@@ -123,7 +213,7 @@ pub fn connections() -> Vec<Connection> {
 /// 只是图标颜色不同（打开过的绿、没打开过的灰）。
 pub fn databases(kind: DbKind) -> &'static [&'static str] {
     match kind {
-        DbKind::MySql => &[
+        DbKind::MySql | DbKind::MariaDb => &[
             "bx11",
             "bx_mall",
             "information_schema",
@@ -141,6 +231,9 @@ pub fn databases(kind: DbKind) -> &'static [&'static str] {
         DbKind::SqlServer => &["daro", "master", "model", "msdb", "tempdb"],
         DbKind::MongoDb => &["admin", "config", "daro", "local"],
         DbKind::Redis => &["db0", "db1", "db2", "db3"],
+        DbKind::ClickHouse => &["daro", "default", "system"],
+        DbKind::Oracle => &["FREEPDB1", "ORCL", "XE"],
+        DbKind::Snowflake => &["DARO", "DEV", "SNOWFLAKE"],
         // SQLite / Access 档的库清单走 catalog（按连接的文件出），mock 档给空
         DbKind::SQLite | DbKind::Access => &[],
     }
@@ -149,19 +242,22 @@ pub fn databases(kind: DbKind) -> &'static [&'static str] {
 /// 数据库下面是否有「模式」这一层。实测参考界面：PostgreSQL 有
 /// （public 等），SQL Server 也有（dbo 等），MySQL 系没有，库即模式。
 pub fn has_schemas(kind: DbKind) -> bool {
-    matches!(kind, DbKind::PostgreSql | DbKind::SqlServer)
+    matches!(kind, DbKind::PostgreSql | DbKind::SqlServer | DbKind::Oracle | DbKind::Snowflake)
 }
 
 pub fn schemas(kind: DbKind) -> &'static [&'static str] {
     match kind {
         DbKind::PostgreSql => &["public"],
         DbKind::SqlServer => &["dbo"],
+        // Oracle 的模式就是用户，Snowflake 每库自带 public
+        DbKind::Oracle => &["SYSTEM"],
+        DbKind::Snowflake => &["PUBLIC"],
         _ => &[],
     }
 }
 
 /// 系统库不参与统计，也不该长出业务表。
-const SYSTEM_DBS: [&str; 10] = [
+const SYSTEM_DBS: [&str; 17] = [
     "information_schema",
     "mysql",
     "performance_schema",
@@ -172,6 +268,15 @@ const SYSTEM_DBS: [&str; 10] = [
     "tempdb",
     "config",
     "local",
+    // ClickHouse：系统库不该长出业务表
+    "system",
+    "INFORMATION_SCHEMA",
+    // Oracle / Snowflake 的系统 schema 与内置库
+    "SYS",
+    "SYSTEM",
+    "OUTLN",
+    "SNOWFLAKE",
+    "SNOWFLAKE_SAMPLE_DATA",
 ];
 
 pub fn is_system_db(db: &str) -> bool {
@@ -260,7 +365,7 @@ const DEMO_EVENTS: [&str; 2] = ["ev_archive_sys_log", "ev_purge_expired_sessions
 
 pub fn events(kind: DbKind) -> &'static [&'static str] {
     match kind {
-        DbKind::MySql => &DEMO_EVENTS,
+        DbKind::MySql | DbKind::MariaDb => &DEMO_EVENTS,
         _ => &[],
     }
 }
@@ -273,6 +378,8 @@ const DEMO_PG_TABLESPACES: [&str; 2] = ["pg_default", "pg_global"];
 
 pub fn tablespaces(kind: DbKind) -> &'static [&'static str] {
     match kind {
+        // MariaDB 不列演示表空间：它没有 MySQL 那套 `information_schema.TABLESPACES`，
+        // 面板口径要和真连接一致（见 main.rs 的 tool_sql）
         DbKind::MySql => &DEMO_MYSQL_TABLESPACES,
         DbKind::PostgreSql => &DEMO_PG_TABLESPACES,
         _ => &[],
@@ -545,10 +652,18 @@ pub fn mock_select_sql(
                     cols.get(*c).map(|m| {
                         let dir = if *asc { "ASC" } else { "DESC" };
                         match kind {
-                            DbKind::MySql | DbKind::MongoDb | DbKind::Redis => {
+                            DbKind::MySql
+                            | DbKind::MariaDb
+                            | DbKind::MongoDb
+                            | DbKind::Redis
+                            | DbKind::ClickHouse => {
                                 format!("`{}` {dir}", m.name)
                             }
-                            DbKind::PostgreSql | DbKind::SqlServer | DbKind::SQLite => {
+                            DbKind::PostgreSql
+                            | DbKind::SqlServer
+                            | DbKind::SQLite
+                            | DbKind::Oracle
+                            | DbKind::Snowflake => {
                                 format!("\"{}\" {dir}", m.name)
                             }
                             DbKind::Access => format!("[{}] {dir}", m.name),
@@ -560,7 +675,7 @@ pub fn mock_select_sql(
         }
     };
     match kind {
-        DbKind::MySql | DbKind::MongoDb | DbKind::Redis => {
+        DbKind::MySql | DbKind::MariaDb | DbKind::MongoDb | DbKind::Redis | DbKind::ClickHouse => {
             format!("SELECT * FROM `{db}`.`{table}`{where_part}{order} LIMIT 0, 1000")
         }
         // SQLite 是单文件库：没有库名前缀，直接表名
@@ -570,6 +685,14 @@ pub fn mock_select_sql(
         DbKind::PostgreSql | DbKind::SqlServer => {
             format!("SELECT * FROM \"{schema}\".\"{table}\"{where_part}{order} LIMIT 1000 OFFSET 0")
         }
+        // Snowflake 取数必须三段名，分页与 PG 同形
+        DbKind::Snowflake => format!(
+            "SELECT * FROM \"{db}\".\"{schema}\".\"{table}\"{where_part}{order} LIMIT 1000 OFFSET 0"
+        ),
+        // Oracle 12c+ 的分页写法是 OFFSET / FETCH，模式即用户名
+        DbKind::Oracle => format!(
+            "SELECT * FROM \"{schema}\".\"{table}\"{where_part}{order} OFFSET 0 ROWS FETCH NEXT 1000 ROWS ONLY"
+        ),
         // Access 不跑 SQL：状态栏给的是等价的整表读取口径
         DbKind::Access => format!("SELECT * FROM [{table}]{where_part}{order}"),
     }

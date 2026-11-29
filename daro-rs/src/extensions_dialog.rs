@@ -1,8 +1,9 @@
 //! 「扩展」窗：照 Zed 的 Extensions 页，把 daro 的扩展单元摆成卡片清单。
 //!
-//! daro 的扩展就是数据库驱动：六个已接入的驱动随应用内置，另外三个在「新建
-//! 连接」里能看到的引擎还没接驱动。这里不摆安装 / 下载数字这类假入口，卡片
-//! 只给真实状态（内置 / 未接入），内置驱动一键开新建连接。
+//! daro 的扩展就是数据库驱动：清单里的引擎都已随应用内置，「新建连接」里
+//! 出现的引擎类型与这张清单同源。这里不摆安装 / 下载数字这类假入口，卡片只给
+//! 真实状态（内置 / 未接入），内置驱动一键开新建连接；将来再接新引擎时，
+//! 没驱动的条目把 kind 留空就会自动落回「未接入」一档。
 //! 搜索、状态筛选、分类筛选都是纯前端过滤。
 
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -47,7 +48,7 @@ struct Extension {
     desc: &'static str,
 }
 
-const EXTENSIONS: [Extension; 9] = [
+const EXTENSIONS: [Extension; 10] = [
     Extension {
         name: "MySQL",
         slug: "mysql",
@@ -77,6 +78,13 @@ const EXTENSIONS: [Extension; 9] = [
         desc: "直接打开本地 SQLite 3 文件，无需服务端。",
     },
     Extension {
+        name: "ClickHouse",
+        slug: "clickhouse",
+        kind: Some(DbKind::ClickHouse),
+        cat: Cat::Relational,
+        desc: "走 HTTP 接口连接 ClickHouse：只读查询与浏览，不支持写回。",
+    },
+    Extension {
         name: "MongoDB",
         slug: "mongodb",
         kind: Some(DbKind::MongoDb),
@@ -93,23 +101,23 @@ const EXTENSIONS: [Extension; 9] = [
     Extension {
         name: "Oracle",
         slug: "oracle",
-        kind: None,
+        kind: Some(DbKind::Oracle),
         cat: Cat::Relational,
-        desc: "驱动尚未接入，暂不可用。",
+        desc: "纯 Rust 直连监听器（服务名或 SID），无需安装客户端：SQL 查询、目录浏览与数据写回；表设计器与执行计划暂未接入。",
     },
     Extension {
         name: "MariaDB",
         slug: "mariadb",
-        kind: None,
+        kind: Some(DbKind::MariaDb),
         cat: Cat::Relational,
-        desc: "驱动尚未接入，暂不可用。",
+        desc: "走 MySQL 协议连接 MariaDB：SQL 查询、表格编辑与导入导出。",
     },
     Extension {
         name: "Snowflake",
         slug: "snowflake",
-        kind: None,
+        kind: Some(DbKind::Snowflake),
         cat: Cat::Relational,
-        desc: "驱动尚未接入，暂不可用。",
+        desc: "走官方 SQL API（HTTPS）：密钥对或令牌认证，只读查询与目录浏览；SELECT 需指定计算仓库。",
     },
 ];
 

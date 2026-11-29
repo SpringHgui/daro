@@ -13,7 +13,7 @@ use crate::art;
 use crate::db_icons;
 use crate::menu::{DropdownMenu as _, PopupMenuItem};
 use crate::ui;
-use crate::mock::{Connection, DbKind};
+use crate::mock::{Connection, DbKind, OracleOpts, SfAuth, SnowflakeOpts};
 use crate::palette::Palette;
 use crate::to_hsla;
 use crate::zed_icons::ZedIcon;
@@ -41,19 +41,20 @@ pub(crate) struct TypeTile {
     pub(crate) icon: &'static str,
 }
 
-/// 只有接入了驱动的类型可选；其余照参考界面摆出来但置灰。
+/// 摆出来的类型都已接入驱动（`kind` 为 `None` 的条目会置灰，留给以后的引擎）。
 /// 连接树底部的筛选弹层复用同一份清单（见 main.rs）。
-pub(crate) const TILES: [TypeTile; 10] = [
+pub(crate) const TILES: [TypeTile; 11] = [
     TypeTile { name: "MySQL", kind: Some(DbKind::MySql), icon: "mysql" },
     TypeTile { name: "PostgreSQL", kind: Some(DbKind::PostgreSql), icon: "postgresql" },
     TypeTile { name: "SQL Server", kind: Some(DbKind::SqlServer), icon: "sqlserver" },
-    TypeTile { name: "Oracle", kind: None, icon: "oracle" },
+    TypeTile { name: "Oracle", kind: Some(DbKind::Oracle), icon: "oracle" },
     TypeTile { name: "SQLite", kind: Some(DbKind::SQLite), icon: "sqlite" },
-    TypeTile { name: "MariaDB", kind: None, icon: "mariadb" },
+    TypeTile { name: "MariaDB", kind: Some(DbKind::MariaDb), icon: "mariadb" },
     TypeTile { name: "MongoDB", kind: Some(DbKind::MongoDb), icon: "mongodb" },
     TypeTile { name: "Redis", kind: Some(DbKind::Redis), icon: "redis" },
-    TypeTile { name: "Snowflake", kind: None, icon: "snowflake" },
+    TypeTile { name: "Snowflake", kind: Some(DbKind::Snowflake), icon: "snowflake" },
     TypeTile { name: "Access", kind: Some(DbKind::Access), icon: "access" },
+    TypeTile { name: "ClickHouse", kind: Some(DbKind::ClickHouse), icon: "clickhouse" },
 ];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -129,6 +130,17 @@ pub struct NewConnectionDialog {
     /// SQL Server 的「验证」：true = Windows 验证（用当前 Windows 账号，不填
     /// 用户名密码）；false = SQL Server 验证。其它引擎恒为 false。
     windows_auth: bool,
+    /// Snowflake 的认证方式：false = 密钥对（私钥只填路径，不填口令）；
+    /// true = 现成令牌（走通用口令栏，掩码输入）。其它引擎恒为 false。
+    sf_token_auth: bool,
+    /// Oracle 的寻址方式：false = 服务名（监听器的 SERVICE_NAME，默认）；
+    /// true = SID。老库（11g XE、只有静态 REGISTER 的实例）只认 SID，
+    /// 两者的登录描述符不同。其它引擎恒为 false。
+    ora_sid: bool,
+    /// Snowflake 专属三栏：私钥路径 / 计算仓库 / 会话角色。其它引擎闲置不用。
+    sf_key_path: Entity<InputState>,
+    sf_warehouse: Entity<InputState>,
+    sf_role: Entity<InputState>,
     last_title: Option<String>,
     save_password: bool,
     status: Option<SharedString>,
@@ -195,7 +207,7 @@ impl NewConnectionDialog {
         let user = cx.new(|cx| {
             InputState::new(window, cx).default_value(initial(
                 |c| c.user.clone(),
-                if preset == Some(DbKind::MySql) {
+                if preset.is_some_and(|k| k.is_mysql_flavor()) {
                     "root".to_string()
                 } else {
                     String::new()
@@ -207,6 +219,31 @@ impl NewConnectionDialog {
                 .default_value(initial(|c| c.password.clone(), String::new()))
                 .masked(true)
         });
+        // Snowflake 的三栏从已存参数还原；没有小节就是默认「密钥对 + 全空」
+        let sf = editing.as_ref().and_then(|c| c.snowflake.clone());
+        let sf_token_auth = sf.as_ref().is_some_and(|o| o.auth == SfAuth::Token);
+        let sf_pick = |pick: fn(&SnowflakeOpts) -> String| {
+            sf.as_ref().map(pick).unwrap_or_default()
+        };
+        let sf_key_path = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("C:\\keys\\rsakey.p8")
+                .default_value(sf_pick(|o| o.key_path.clone()))
+        });
+        let sf_warehouse = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("计算仓库（SELECT 必需）")
+                .default_value(sf_pick(|o| o.warehouse.clone()))
+        });
+        let sf_role = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("留空用账号默认角色")
+                .default_value(sf_pick(|o| o.role.clone()))
+        });
+        let ora_sid = editing
+            .as_ref()
+            .and_then(|c| c.oracle)
+            .is_some_and(|o| o.sid);
         // 参考界面新建连接时「保存密码」默认勾选
         let save_password = editing
             .as_ref()
@@ -224,6 +261,11 @@ impl NewConnectionDialog {
         cx.subscribe(&port, notify).detach();
         cx.subscribe(&database, notify).detach();
         cx.subscribe(&user, notify).detach();
+        // Snowflake 令牌模式的「确定」要跟着口令栏走，口令栏也得订阅
+        cx.subscribe(&password, notify).detach();
+        cx.subscribe(&sf_key_path, notify).detach();
+        cx.subscribe(&sf_warehouse, notify).detach();
+        cx.subscribe(&sf_role, notify).detach();
 
         // 编辑态 / 按类型直开都直接从表单起步，同样把焦点落在连接名称上
         if editing.is_some() || preset.is_some() {
@@ -256,6 +298,11 @@ impl NewConnectionDialog {
             uri_mode: false,
             sqlite_new: 0,
             windows_auth,
+            ora_sid,
+            sf_token_auth,
+            sf_key_path,
+            sf_warehouse,
+            sf_role,
             last_title: None,
             save_password,
             status: None,
@@ -331,7 +378,7 @@ impl NewConnectionDialog {
             let host = "localhost".to_string();
             self.host.update(cx, |s, cx| s.set_value(host, window, cx));
         }
-        if kind == DbKind::MySql && self.user.read(cx).value().trim().is_empty() {
+        if kind.is_mysql_flavor() && self.user.read(cx).value().trim().is_empty() {
             let user = "root".to_string();
             self.user.update(cx, |s, cx| s.set_value(user, window, cx));
         }
@@ -374,6 +421,24 @@ impl NewConnectionDialog {
         if self.host.read(cx).value().trim().is_empty() {
             return false;
         }
+        if self.kind == DbKind::Snowflake {
+            // 主机是账号标识符、端口固定走 443，不校验；但用户名和一种凭据必须齐
+            if self.user.read(cx).value().trim().is_empty() {
+                return false;
+            }
+            return if self.sf_token_auth {
+                !self.password.read(cx).value().trim().is_empty()
+            } else {
+                !self.sf_key_path.read(cx).value().trim().is_empty()
+            };
+        }
+        if self.kind == DbKind::Oracle {
+            // 驱动只支持口令认证：用户名和「初始数据库」栏里的服务名 / SID
+            // 缺一不可，留空点保存只会换来一次登录失败
+            return !self.user.read(cx).value().trim().is_empty()
+                && !self.database.read(cx).value().trim().is_empty()
+                && self.port.read(cx).value().trim().parse::<u16>().is_ok();
+        }
         if self.kind == DbKind::SqlServer {
             // SQL Server 验证必须有用户名；Windows 验证用当前账号，不拦
             if !self.windows_auth && self.user.read(cx).value().trim().is_empty() {
@@ -390,6 +455,32 @@ impl NewConnectionDialog {
         self.port.read(cx).value().trim().parse::<u16>().is_ok()
     }
 
+    /// 口令行要不要摆。Snowflake 走密钥对时没有口令可填——JWT 由私钥现签，
+    /// 口令栏留着只会让人误以为填了有用。
+    fn shows_password_row(&self) -> bool {
+        !(self.kind == DbKind::Snowflake && !self.sf_token_auth)
+    }
+
+    /// Oracle 专属小节：其它引擎返回 `None`，不往 connections.json 里塞空节。
+    fn oracle_opts(&self) -> Option<OracleOpts> {
+        (self.kind == DbKind::Oracle).then(|| OracleOpts { sid: self.ora_sid })
+    }
+
+    /// Snowflake 专属小节：其它引擎返回 `None`，不往 connections.json 里塞空节。
+    fn snowflake_opts(&self, cx: &Context<Self>) -> Option<SnowflakeOpts> {
+        (self.kind == DbKind::Snowflake).then(|| SnowflakeOpts {
+            // URI 页只解析得出账号 / 用户 / 口令，带不出私钥：有连接串就当令牌
+            auth: if self.sf_token_auth || self.uri_mode {
+                SfAuth::Token
+            } else {
+                SfAuth::KeyPair
+            },
+            key_path: self.sf_key_path.read(cx).value().trim().to_string(),
+            warehouse: self.sf_warehouse.read(cx).value().trim().to_string(),
+            role: self.sf_role.read(cx).value().trim().to_string(),
+        })
+    }
+
     /// 表单 → 连接参数：「确定」和「测试连接」共用一套取字段口径。
     fn form_parts(&self, cx: &Context<Self>) -> Option<UriParts> {
         if self.uri_mode {
@@ -403,6 +494,12 @@ impl NewConnectionDialog {
                 self.user.read(cx).value().trim().to_string(),
                 self.password.read(cx).value().to_string(),
             )
+        };
+        // 密钥对模式不摆口令栏，编辑态里残留的口令不该继续留档
+        let password = if self.kind == DbKind::Snowflake && !self.sf_token_auth {
+            String::new()
+        } else {
+            password
         };
         Some((
             self.kind,
@@ -437,7 +534,7 @@ impl NewConnectionDialog {
             say(self, "请填写数据库文件路径".into(), cx);
             return;
         }
-        let conn = Connection::new(
+        let mut conn = Connection::new(
             String::new(),
             kind,
             host,
@@ -448,6 +545,7 @@ impl NewConnectionDialog {
             "",
             false,
         );
+        conn.snowflake = self.snowflake_opts(cx);
         // 约定：先把「测试中」推上屏，再去后台占线程
         self.testing = true;
         say(self, "测试中…".into(), cx);
@@ -484,18 +582,29 @@ impl NewConnectionDialog {
         };
         match self.mode {
             ConnDialogMode::Create | ConnDialogMode::CreateWithKind(_) => {
-                let conn =
+                let mut conn =
                     Connection::new(name, kind, host, port, database, user, password, "", false);
+                conn.save_password = self.save_password;
+                conn.snowflake = self.snowflake_opts(cx);
+                conn.oracle = self.oracle_opts();
                 self.parent.update(cx, |app, cx| {
                     app.push_connection(conn);
                     cx.notify();
                 });
             }
             ConnDialogMode::Edit(ix) => {
+                let sf = self.snowflake_opts(cx);
+                let ora = self.oracle_opts();
                 self.parent.update(cx, |app, cx| {
                     app.apply_connection_edit(
                         ix, name, kind, host, port, database, user, password, false,
                     );
+                    // 引擎专属小节不在通用编辑签名里，落库后单独覆盖一次
+                    if let Some(c) = app.conns.get_mut(ix) {
+                        c.save_password = self.save_password;
+                        c.snowflake = sf;
+                        c.oracle = ora;
+                    }
                     cx.notify();
                 });
             }
@@ -884,6 +993,70 @@ impl NewConnectionDialog {
             }))
     }
 
+    /// Snowflake 私钥选择：只填路径，密钥内容既不读也不落 connections.json。
+    fn sf_browse_button(&self, cx: &mut Context<Self>) -> Button {
+        ui::secondary_button("browse-key", "...")
+            .h(px(BROWSE_W))
+            .w(px(BROWSE_W))
+            .min_w(px(BROWSE_W))
+            .px(px(0.))
+            .text_size(px(12.))
+            .on_click(cx.listener(|this, _, window, cx| {
+                let dialog = rfd::AsyncFileDialog::new()
+                    .set_title("选择 Snowflake 私钥（未加密 PKCS#8）")
+                    .add_filter("私钥", &["p8", "pem", "key"]);
+                ui::pick_file(window, dialog, cx, |this, window, cx, path| {
+                    let text = path.display().to_string();
+                    this.sf_key_path
+                        .update(cx, |s, cx| s.set_value(text, window, cx));
+                    cx.notify();
+                });
+            }))
+    }
+
+    /// Snowflake 的「认证方式」：密钥对（官方推荐，SQL API 不认用户名 + 口令）
+    /// 与现成令牌两条路，都是驱动真实现的，没有第三种选项。
+    fn sf_auth_radios(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex().gap(px(16.)).items_center().children(
+            [(false, "密钥对（私钥文件）"), (true, "访问令牌")]
+                .into_iter()
+                .map(|(token, label)| {
+                    ui::radio(
+                        ("sf-auth", usize::from(token)),
+                        label,
+                        self.sf_token_auth == token,
+                        true,
+                        self.dark,
+                        cx.listener(move |this, _, _, cx| {
+                            this.sf_token_auth = token;
+                            cx.notify();
+                        }),
+                    )
+                }),
+        )
+    }
+
+    /// Oracle 的「连接类型」：服务名（默认）/ SID，驱动按两种登录描述符分别拼。
+    fn ora_sid_radios(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex().gap(px(16.)).items_center().children(
+            [(false, "服务名"), (true, "SID (instance_name)")]
+                .into_iter()
+                .map(|(sid, label)| {
+                    ui::radio(
+                        ("ora-sid", usize::from(sid)),
+                        label,
+                        self.ora_sid == sid,
+                        true,
+                        self.dark,
+                        cx.listener(move |this, _, _, cx| {
+                            this.ora_sid = sid;
+                            cx.notify();
+                        }),
+                    )
+                }),
+        )
+    }
+
     fn sqlite_types(&self, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex().gap(px(8.)).children((0..3u8).map(|ix| {
             ui::radio(
@@ -1121,6 +1294,16 @@ impl NewConnectionDialog {
                     )
                     .mt(px(8.)),
                 )
+                // 同一个填法在服务名与 SID 之间含义不同，得让用户指明白
+                .when(self.kind == DbKind::Oracle, |s| {
+                    s.child(
+                        self.form_line(
+                            "连接类型",
+                            div().w(px(WIDE_W)).child(self.ora_sid_radios(cx)),
+                        )
+                        .mt(px(8.)),
+                    )
+                })
                 .when(self.kind == DbKind::SqlServer, |s| {
                     s.child(
                         self.form_line(
@@ -1141,9 +1324,67 @@ impl NewConnectionDialog {
                         )
                         .mt(px(8.)),
                     )
+                })
+                // Snowflake 的 SQL API 只认密钥对签出的 JWT 或现成令牌，
+                // 这两栏（外加仓库 / 角色）是驱动真会发出去的参数
+                .when(self.kind == DbKind::Snowflake, |s| {
+                    s.child(
+                        self.form_line(
+                            "认证方式",
+                            div().w(px(WIDE_W)).child(self.sf_auth_radios(cx)),
+                        )
+                        .mt(px(8.)),
+                    )
+                    .when(!self.sf_token_auth, |s| {
+                        s.child(
+                            self.form_line(
+                                "私钥文件",
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .w(px(WIDE_W + 4. + BROWSE_W))
+                                    .child(
+                                        div()
+                                            .w(px(WIDE_W))
+                                            .child(ui::field_input(
+                                                &self.sf_key_path,
+                                                self.dark,
+                                                window,
+                                                cx,
+                                            )),
+                                    )
+                                    .child(self.sf_browse_button(cx)),
+                            )
+                            .mt(px(8.)),
+                        )
+                    })
                     .child(
                         self.form_line(
-                            "密码",
+                            "计算仓库",
+                            div()
+                                .w(px(WIDE_W))
+                                .child(ui::field_input(&self.sf_warehouse, self.dark, window, cx)),
+                        )
+                        .mt(px(8.)),
+                    )
+                    .child(
+                        self.form_line(
+                            "角色",
+                            div()
+                                .w(px(WIDE_W))
+                                .child(ui::field_input(&self.sf_role, self.dark, window, cx)),
+                        )
+                        .mt(px(8.)),
+                    )
+                })
+                .when(!self.windows_auth && self.shows_password_row(), |s| {
+                    s.child(
+                        self.form_line(
+                            if self.kind == DbKind::Snowflake {
+                                "访问令牌"
+                            } else {
+                                "密码"
+                            },
                             div()
                                 .w(px(MID_W))
                                 .child(ui::field_input(&self.password, self.dark, window, cx)),
@@ -1258,10 +1499,14 @@ fn parse_uri(raw: &str) -> Option<UriParts> {
     let (scheme, rest) = raw.split_once("://")?;
     let kind = match scheme.to_ascii_lowercase().as_str() {
         "mysql" => DbKind::MySql,
+        "mariadb" => DbKind::MariaDb,
         "postgres" | "postgresql" => DbKind::PostgreSql,
         "sqlserver" | "mssql" => DbKind::SqlServer,
         "mongodb" => DbKind::MongoDb,
         "redis" => DbKind::Redis,
+        "clickhouse" => DbKind::ClickHouse,
+        // 连接串只带得出账号 / 用户 / 令牌：私钥那一路必须回表单填
+        "snowflake" => DbKind::Snowflake,
         _ => return None,
     };
     let (credentials, location) = match rest.rsplit_once('@') {

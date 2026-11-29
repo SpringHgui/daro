@@ -23,6 +23,17 @@
     "trademark_owner": "qishibo / Another Redis Desktop Manager(仓库以 MIT 授权,含该图标)",
     "viewBox": "n/a (PNG)"
   },
+  "clickhouse": {
+    "bytes": 470,
+    "candidates": [
+      "https://cdn.jsdelivr.net/npm/simple-icons@11.1.0/icons/clickhouse.svg"
+    ],
+    "mark": "五根条柱",
+    "note": "统一实心图标：品牌色圆角瓦片 + 实心图形。图形做单色化，并按视觉包围盒统一缩放；非图形文字（字标）一律裁掉，保证 16px 仍可辨认。品牌黄 #FFCC66 上叠白色条柱对比不足，这里按原厂深色字标的配色反过来：黄底 + #1D1D1B 条柱。",
+    "source_url": "https://cdn.jsdelivr.net/npm/simple-icons@11.1.0/icons/clickhouse.svg",
+    "trademark_owner": "ClickHouse, Inc.",
+    "viewBox": "0 0 24 24"
+  },
   "gitee": {
     "bytes": 606,
     "candidates": [

@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 24 24">
+  <!-- clickhouse:品牌黄瓦片 + 深色条柱（白色条压品牌黄对比不足，故反相）;出处见 SOURCES.json -->
+  <rect x="1.2" y="1.2" width="21.6" height="21.6" rx="3.4" fill="#FFCC66"/>
+  <g transform="translate(4 4) scale(0.667)" fill="#1D1D1B"><path d="M21.333 10H24v4h-2.667ZM16 1.335h2.667v21.33H16Zm-5.333 0h2.666v21.33h-2.666ZM0 22.665V1.335h2.667v21.33zm5.333-21.33H8v21.33H5.333Z"/></g>
+</svg>

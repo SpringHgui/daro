@@ -15,8 +15,8 @@ use crate::catalog;
 use crate::db_types::{ColMeta, ExecOutcome, GridChanges, ScriptRun, SelectPage};
 use crate::mock::{Connection, DbKind};
 use crate::{
-    access_driver, mongo_driver, mysql_driver, pg_driver, redis_driver, sqlite_driver,
-    sqlserver_driver,
+    access_driver, clickhouse_driver, mongo_driver, mysql_driver, oracle_driver, pg_driver,
+    redis_driver, snowflake_driver, sqlite_driver, sqlserver_driver,
 };
 
 /// 是否已有真驱动（决定树上要不要建连、页签要不要真取数）。
@@ -27,16 +27,31 @@ pub fn is_real(kind: DbKind) -> bool {
             | DbKind::Access
             | DbKind::PostgreSql
             | DbKind::MySql
+            | DbKind::MariaDb
             | DbKind::SqlServer
             | DbKind::MongoDb
             | DbKind::Redis
+            | DbKind::ClickHouse
+            | DbKind::Snowflake
+            | DbKind::Oracle
     )
 }
 
 /// 引擎层是否只读（MongoDB 走游标写回，Access 是纯 Rust 解析文件页）。
 /// 网格编辑、建表 / 改表、导入、复制粘贴全部按这道门收放。
+///
+/// ClickHouse 也走这道门：它没有事务，`GridChanges` 「一次写回包在一个事务里、
+/// 任何一条失败整体回滚」的契约在这里做不到——半截成功的写回比不让写危险得多。
+/// 另外 UPDATE / DELETE 只对 MergeTree 系成立且是异步 mutation，语义与网格的
+/// 「改一格就生效」对不上。
+///
+/// Snowflake 同样先按只读交付：SQL API 本身能写，但没有连真机回归就把写口开着，
+/// 风险落在用户数据那边；取数 / 目录 / 查询页是真实链路，写语句在客户端就拒。
 pub fn is_read_only(kind: DbKind) -> bool {
-    matches!(kind, DbKind::MongoDb | DbKind::Access)
+    matches!(
+        kind,
+        DbKind::MongoDb | DbKind::Access | DbKind::ClickHouse | DbKind::Snowflake
+    )
 }
 
 /// 这条连接走不走真库。
@@ -69,7 +84,8 @@ pub fn pg_params(conn: &Connection, db: &str) -> pg_driver::Params {
 }
 
 /// 连接表单 → MySQL 档位。MySQL 一条连接能看全部库，`dbname` 只是登录时
-/// 落在哪个库，取数一律走 `库.表` 全限定。
+/// 落在哪个库，取数一律走 `库.表` 全限定。MariaDB 走同一份参数（同一套客户端
+/// 协议），只在 `mariadb` 上留个记号给方言分叉用。
 pub fn mysql_params(conn: &Connection) -> mysql_driver::Params {
     mysql_driver::Params {
         host: conn.host.trim().to_string(),
@@ -77,6 +93,7 @@ pub fn mysql_params(conn: &Connection) -> mysql_driver::Params {
         user: conn.user.clone(),
         password: conn.password.clone(),
         dbname: conn.database.trim().to_string(),
+        mariadb: conn.kind == DbKind::MariaDb,
     }
 }
 
@@ -93,6 +110,68 @@ pub fn sqlserver_params(conn: &Connection, db: &str) -> sqlserver_driver::Params
         user: conn.user.clone(),
         password: conn.password.clone(),
         dbname,
+    }
+}
+
+/// 连接表单 → ClickHouse 档位。一条连接看全部库，取数走 `` `库`.`表` `` 全限定，
+/// 所以 `dbname` 只是查询页里不带库名的表名落在哪。
+pub fn clickhouse_params(conn: &Connection, db: &str) -> clickhouse_driver::Params {
+    let dbname = if db.trim().is_empty() {
+        conn.database.trim().to_string()
+    } else {
+        db.trim().to_string()
+    };
+    clickhouse_driver::Params {
+        host: conn.host.trim().to_string(),
+        port: if conn.port == 0 { 8123 } else { conn.port },
+        user: conn.user.clone(),
+        password: conn.password.clone(),
+        dbname,
+    }
+}
+
+/// 连接表单 → Snowflake 档位。账号写「服务器」里，认证看连接自带的
+/// `snowflake` 小节：密钥对模式走私钥文件现签 JWT，令牌模式直接把口令当 Bearer；
+/// 两种都没有就不填（驱动侧报「需要私钥文件或访问令牌」）。
+pub fn snowflake_params(conn: &Connection, db: &str) -> snowflake_driver::Params {
+    let opts = conn.snowflake.clone().unwrap_or_default();
+    let token = if opts.auth == crate::mock::SfAuth::Token {
+        conn.password.trim().to_string()
+    } else {
+        String::new()
+    };
+    snowflake_driver::Params {
+        account: conn.host.trim().to_string(),
+        port: if conn.port == 0 { 443 } else { conn.port },
+        user: conn.user.trim().to_string(),
+        token,
+        key_path: opts.key_path.trim().to_string(),
+        warehouse: opts.warehouse.trim().to_string(),
+        role: opts.role.trim().to_string(),
+        database: if db.trim().is_empty() {
+            conn.database.trim().to_string()
+        } else {
+            db.trim().to_string()
+        },
+    }
+}
+
+/// 连接表单 → Oracle 档位。Oracle 没有「库 → 模式 → 表」三层：模式就是用户，
+/// 表名两段 `模式.表`；「初始数据库」栏存的是服务名（或 SID），只参与登录，
+/// 不进表名。
+///
+/// 参数里没有 `db`：一条 TNS 会话只能落在登录时选的那个容器里，切换树中的库
+/// 节点不会换服务（`SYS_CONTEXT` 报的库名也可能与服务名不同名，拿它当登录串
+/// 会连不上），所以服务名恒取连接表单。
+pub fn oracle_params(conn: &Connection) -> oracle_driver::Params {
+    let opts = conn.oracle.clone().unwrap_or_default();
+    oracle_driver::Params {
+        host: conn.host.trim().to_string(),
+        port: if conn.port == 0 { 1521 } else { conn.port },
+        user: conn.user.clone(),
+        password: conn.password.clone(),
+        service: conn.database.trim().to_string(),
+        sid: opts.sid,
     }
 }
 
@@ -137,6 +216,7 @@ pub enum Target {
         schema: String,
         params: pg_driver::Params,
     },
+    /// MariaDB 复用这一档（同一套客户端协议），方言看 `params.mariadb`。
     MySql {
         conn: String,
         db: String,
@@ -153,6 +233,28 @@ pub enum Target {
         db: String,
         params: mongo_driver::Params,
     },
+    /// ClickHouse 与 MySQL 同构：一条连接看全部库，没有模式层。
+    ClickHouse {
+        conn: String,
+        db: String,
+        params: clickhouse_driver::Params,
+    },
+    /// Snowflake 取数必须给三段名，所以 `schema` 随档位一起带下去，
+    /// 树里没给模式时兜默认 `PUBLIC`。
+    Snowflake {
+        conn: String,
+        db: String,
+        schema: String,
+        params: snowflake_driver::Params,
+    },
+    /// Oracle 的「库」就是登录的那个服务，模式 = 用户；表名两段，
+    /// `db` 只用于把树节点与页签坐标对上，不进限定名。
+    Oracle {
+        conn: String,
+        db: String,
+        schema: String,
+        params: oracle_driver::Params,
+    },
 }
 
 /// 用户常驻事务句柄。持有与读缓存隔离的独立物理连接；
@@ -168,6 +270,11 @@ pub trait TxBackend: Send {
     fn execute(&mut self, stmt: &str, max_rows: usize) -> Result<ExecOutcome, String>;
     fn commit(&mut self) -> Result<(), String>;
     fn rollback(&mut self) -> Result<(), String>;
+    /// 事务连接是否还能用。默认所有驱动都活着；只有「语句失败会把会话整个打断」
+    /// 的驱动（Oracle）需要覆盖，脚本据此停下并标出这批已随会话回滚。
+    fn is_alive(&self) -> bool {
+        true
+    }
 }
 
 impl TxHandle {
@@ -191,6 +298,10 @@ impl TxHandle {
     /// 是否仍在事务中（未被提交 / 回滚过）。
     pub fn active(&self) -> bool {
         !self.done
+    }
+    /// 事务还能不能继续跑语句：已提交 / 已回滚，或连接被服务端打断，都不行。
+    pub fn alive(&self) -> bool {
+        self.active() && self.inner.is_alive()
     }
 }
 
@@ -243,8 +354,8 @@ impl Target {
                     params: pg_params(conn, db),
                 })
             }
-            // MySQL 没有模式层：库下面直接是表 / 视图
-            DbKind::MySql => {
+            // MySQL / MariaDB 没有模式层：库下面直接是表 / 视图
+            DbKind::MySql | DbKind::MariaDb => {
                 let db = db.trim();
                 let mut params = mysql_params(conn);
                 // 查询页的库下拉优先于连接表单里的默认库：后台脚本另开连接跑，
@@ -273,6 +384,36 @@ impl Target {
                 db: db.to_string(),
                 params: mongo_params(conn),
             }),
+            // ClickHouse 没有模式层：库下面直接是表 / 视图 / 物化视图
+            DbKind::ClickHouse => Some(Target::ClickHouse {
+                conn: conn.name.clone(),
+                db: db.to_string(),
+                params: clickhouse_params(conn, db),
+            }),
+            // Snowflake 三段名：库 + 模式都从树里取，没有模式上下文时补默认 PUBLIC
+            DbKind::Snowflake => Some(Target::Snowflake {
+                conn: conn.name.clone(),
+                db: db.to_string(),
+                schema: if schema.trim().is_empty() {
+                    snowflake_driver::DEFAULT_SCHEMA.to_string()
+                } else {
+                    schema.trim().to_string()
+                },
+                params: snowflake_params(conn, db),
+            }),
+            // Oracle 的树没有真正的库层：库节点就是登录的服务，模式 = 用户。
+            // 页签没带模式坐标时兜到登录用户（未加引号建的用户在服务端已折叠
+            // 成大写，与 ALL_USERS 里显示的名字一致），SQL 一律带限定名
+            DbKind::Oracle => Some(Target::Oracle {
+                conn: conn.name.clone(),
+                db: db.to_string(),
+                schema: if schema.trim().is_empty() {
+                    conn.user.trim().to_ascii_uppercase()
+                } else {
+                    schema.trim().to_string()
+                },
+                params: oracle_params(conn),
+            }),
             // Redis 没有表 / SQL：键浏览走自己的页签
             _ => None,
         }
@@ -283,9 +424,20 @@ impl Target {
             Target::Sqlite { .. } => DbKind::SQLite,
             Target::Access { .. } => DbKind::Access,
             Target::Pg { .. } => DbKind::PostgreSql,
-            Target::MySql { .. } => DbKind::MySql,
+            // MariaDB 与 MySQL 共用 MySQL 驱动落点，靠参数里的记号分辨方言
+            Target::MySql { params, .. } => {
+                if params.mariadb {
+                    DbKind::MariaDb
+                } else {
+                    DbKind::MySql
+                }
+            }
             Target::SqlServer { .. } => DbKind::SqlServer,
             Target::Mongo { .. } => DbKind::MongoDb,
+            Target::ClickHouse { .. } => DbKind::ClickHouse,
+            // Snowflake 也是「一条连接看全部库」：账号即 endpoint，库切换走 USE
+            Target::Snowflake { .. } => DbKind::Snowflake,
+            Target::Oracle { .. } => DbKind::Oracle,
         }
     }
 
@@ -295,14 +447,20 @@ impl Target {
         match self {
             Target::Sqlite { conn, .. } | Target::Access { conn, .. } => conn.clone(),
             Target::Pg { conn, db, .. } => pg_driver::key(conn, db),
-            Target::MySql { conn, .. } | Target::SqlServer { conn, .. } | Target::Mongo { conn, .. } => {
-                conn.clone()
-            }
+            Target::MySql { conn, .. }
+            | Target::SqlServer { conn, .. }
+            | Target::Mongo { conn, .. }
+            | Target::ClickHouse { conn, .. }
+            | Target::Snowflake { conn, .. }
+            // Oracle 一条会话就是一个服务，键不带库名
+            | Target::Oracle { conn, .. } => conn.clone(),
         }
     }
 
     /// 驱动拼 SQL 用的限定名：SQLite 是库（ATTACH）名，PG 是模式名，
-    /// MySQL 是库名，SQL Server 是模式名，MongoDB 是库名。
+    /// MySQL 是库名，SQL Server 是模式名，MongoDB 是库名，ClickHouse 是库名，
+    /// Snowflake 是模式名（库另走三段名拼装）。
+    /// Oracle 是模式名（= 登录用户）。
     pub(crate) fn space(&self) -> &str {
         match self {
             Target::Sqlite { db, .. } => db,
@@ -312,14 +470,19 @@ impl Target {
             Target::MySql { db, .. } => db,
             Target::SqlServer { schema, .. } => schema,
             Target::Mongo { db, .. } => db,
+            Target::ClickHouse { db, .. } => db,
+            Target::Snowflake { schema, .. } => schema,
+            Target::Oracle { schema, .. } => schema,
         }
     }
 
-    /// 该方言的标识符引用形式（MySQL 反引号，SQL Server 方括号，其余双引号，
-    /// 内部同名符双写）。
+    /// 该方言的标识符引用形式（MySQL / ClickHouse 反引号，SQL Server 方括号，
+    /// 其余双引号，内部同名符双写）。
     pub fn quote(&self, ident: &str) -> String {
         match self {
-            Target::MySql { .. } => format!("`{}`", ident.replace('`', "``")),
+            Target::MySql { .. } | Target::ClickHouse { .. } => {
+                format!("`{}`", ident.replace('`', "``"))
+            }
             Target::SqlServer { .. } => sqlserver_driver::quote_ident(ident),
             // Access 的标识符用方括号，内部 `]` 双写；只用于状态栏展示的 SQL
             Target::Access { .. } => format!("[{}]", ident.replace(']', "]]")),
@@ -337,11 +500,14 @@ impl Target {
         }
     }
 
-    /// DDL 用的表限定名（`库.表` / `模式.表` / SQL Server 三段），与取数侧
-    /// 同一套方言口径。
+    /// DDL 用的表限定名（`库.表` / `模式.表` / SQL Server 与 Snowflake 三段），
+    /// 与取数侧同一套方言口径。
     pub fn qualified_table(&self, table: &str) -> String {
         match self {
             Target::SqlServer { db, schema, .. } => sqlserver_driver::qualify(db, schema, table),
+            Target::Snowflake { db, schema, .. } => snowflake_driver::qualify(db, schema, table),
+            // Oracle 两段名 `模式.表`：服务名不参与限定
+            Target::Oracle { db, schema, .. } => oracle_driver::qualify(db, schema, table),
             _ => format!("{}{}", self.qualified_prefix(), self.quote(table)),
         }
     }
@@ -358,6 +524,11 @@ impl Target {
             Target::MySql { params, .. } => mysql_driver::ensure(&self.keyed(), params),
             Target::SqlServer { params, .. } => sqlserver_driver::ensure(&self.keyed(), params),
             Target::Mongo { params, .. } => mongo_driver::ensure(&self.keyed(), params),
+            Target::ClickHouse { params, .. } => clickhouse_driver::ensure(&self.keyed(), params),
+            Target::Snowflake { params, .. } => snowflake_driver::ensure(&self.keyed(), params),
+            Target::Oracle { params, .. } => {
+                oracle_driver::ensure(&self.keyed(), params).map_err(|e| oracle_driver::explain(&e.msg))
+            }
         }
     }
 
@@ -372,6 +543,9 @@ impl Target {
             Target::MySql { .. } => mysql_driver::is_open(&self.keyed()),
             Target::SqlServer { .. } => sqlserver_driver::is_open(&self.keyed()),
             Target::Mongo { .. } => mongo_driver::is_open(&self.keyed()),
+            Target::ClickHouse { .. } => clickhouse_driver::is_open(&self.keyed()),
+            Target::Snowflake { .. } => snowflake_driver::is_open(&self.keyed()),
+            Target::Oracle { .. } => oracle_driver::is_open(&self.keyed()),
         }
     }
 
@@ -398,6 +572,9 @@ impl Target {
             Target::MySql { .. } => mysql_driver::QUERY_ROW_LIMIT,
             Target::SqlServer { .. } => sqlserver_driver::QUERY_ROW_LIMIT,
             Target::Mongo { .. } => mongo_driver::QUERY_ROW_LIMIT,
+            Target::ClickHouse { .. } => clickhouse_driver::QUERY_ROW_LIMIT,
+            Target::Snowflake { .. } => snowflake_driver::QUERY_ROW_LIMIT,
+            Target::Oracle { .. } => oracle_driver::QUERY_ROW_LIMIT,
         }
     }
 
@@ -451,6 +628,40 @@ impl Target {
                 offset,
                 limit,
             ),
+            Target::ClickHouse { params, .. } => clickhouse_driver::select_table(
+                &self.keyed(),
+                params,
+                self.space(),
+                table,
+                where_sql,
+                orders,
+                offset,
+                limit,
+            ),
+            Target::Snowflake {
+                db, schema, params, ..
+            } => snowflake_driver::select_table(
+                &self.keyed(),
+                params,
+                db,
+                schema,
+                table,
+                where_sql,
+                orders,
+                offset,
+                limit,
+            ),
+            Target::Oracle { db, schema, params, .. } => oracle_driver::select_table(
+                &self.keyed(),
+                params,
+                db,
+                schema,
+                table,
+                where_sql,
+                orders,
+                offset,
+                limit,
+            ),
             Target::SqlServer {
                 db, schema, params, ..
             } => sqlserver_driver::select_table(
@@ -494,6 +705,15 @@ impl Target {
             Target::Pg { .. } => pg_driver::count_table(&self.keyed(), self.space(), table, where_sql),
             Target::MySql { .. } => {
                 mysql_driver::count_table(&self.keyed(), self.space(), table, where_sql)
+            }
+            Target::ClickHouse { db, params, .. } => {
+                clickhouse_driver::count_table(&self.keyed(), params, db, table, where_sql)
+            }
+            Target::Snowflake { db, schema, params, .. } => {
+                snowflake_driver::count_table(&self.keyed(), params, db, schema, table, where_sql)
+            }
+            Target::Oracle { db, schema, params, .. } => {
+                oracle_driver::count_table(&self.keyed(), params, db, schema, table, where_sql)
             }
             Target::SqlServer {
                 db, schema, params, ..
@@ -545,6 +765,21 @@ impl Target {
                 limit,
                 offset,
             ),
+            Target::ClickHouse { .. } => clickhouse_driver::select_table_sql(
+                cols,
+                self.space(),
+                table,
+                where_sql,
+                orders,
+                limit,
+                offset,
+            ),
+            Target::Snowflake { db, schema, .. } => snowflake_driver::select_table_sql(
+                cols, db, schema, table, where_sql, orders, limit, offset,
+            ),
+            Target::Oracle { db, schema, .. } => oracle_driver::select_table_sql(
+                cols, db, schema, table, where_sql, orders, limit, offset,
+            ),
             Target::SqlServer {
                 db, schema, ..
             } => sqlserver_driver::select_table_sql(
@@ -572,6 +807,17 @@ impl Target {
             Target::MySql { params, .. } => {
                 mysql_driver::all_columns_by_table(params, self.space())
             }
+            Target::ClickHouse { db, params, .. } => {
+                clickhouse_driver::all_columns_by_table(params, db)
+            }
+            Target::Snowflake { db, params, .. } => snowflake_driver::all_columns_by_table(params, db),
+            // 补全按当前模式（= 用户）收口，与其它方言的「本库表 → 列」同构
+            Target::Oracle { schema, params, .. } => oracle_driver::dict(
+                &self.keyed(),
+                params,
+                |c| Ok(oracle_driver::all_columns_by_table(c, schema)),
+            )
+            .unwrap_or_default(),
             Target::SqlServer {
                 schema, params, ..
             } => sqlserver_driver::all_columns_by_table(&self.keyed(), params, schema),
@@ -597,7 +843,13 @@ impl Target {
             Target::SqlServer { .. } => format!("SET SHOWPLAN_ALL ON; {stmt}"),
             // Access 不执行 SQL，没有可解释的执行计划
             Target::Access { .. } | Target::Mongo { .. } => stmt.to_string(),
-            Target::Pg { .. } | Target::MySql { .. } => format!("EXPLAIN {stmt}"),
+            Target::Pg { .. }
+            | Target::MySql { .. }
+            | Target::ClickHouse { .. }
+            | Target::Snowflake { .. } => format!("EXPLAIN {stmt}"),
+            // Oracle 的可读计划要两趟（EXPLAIN PLAN FOR 写 PLAN_TABLE，再由
+            // DBMS_XPLAN.DISPLAY 取回），单语句接口给不出结果集；菜单层挡掉入口
+            Target::Oracle { .. } => format!("EXPLAIN PLAN FOR {stmt}"),
         }
     }
 
@@ -610,7 +862,14 @@ impl Target {
             Target::MySql { .. } => {
                 mysql_driver::execute_stmt(&self.keyed(), self.space(), stmt, max_rows)
             }
+            Target::ClickHouse { db, params, .. } => {
+                clickhouse_driver::execute_stmt(&self.keyed(), params, db, stmt, max_rows)
+            }
+            Target::Snowflake { db, params, .. } => {
+                snowflake_driver::execute_stmt(&self.keyed(), params, db, stmt, max_rows)
+            }
             Target::SqlServer { .. } => sqlserver_driver::execute_stmt(&self.keyed(), stmt, max_rows),
+            Target::Oracle { .. } => oracle_driver::execute_stmt(&self.keyed(), stmt, max_rows),
             Target::Mongo { .. } => Err("MongoDB 不支持 SQL 语句执行，请使用集合浏览".to_string()),
             Target::Access { .. } => {
                 Err("Access 连接为只读，不支持执行 SQL 语句".to_string())
@@ -619,9 +878,16 @@ impl Target {
     }
 
     /// 该目标是否支持用户事务（SQLite / PG / MySQL / SQLServer 支持；
-    /// Access 只读、Mongo 无 SQL 故不支持）。
+    /// Access 只读、Mongo 无 SQL、ClickHouse 没有事务、Snowflake 走 SQL API
+    /// 每请求一条语句且没有会话级事务句柄，故不支持）。
     pub fn supports_tx(&self) -> bool {
-        !matches!(self, Target::Access { .. } | Target::Mongo { .. })
+        !matches!(
+            self,
+            Target::Access { .. }
+                | Target::Mongo { .. }
+                | Target::ClickHouse { .. }
+                | Target::Snowflake { .. }
+        )
     }
 
     /// 开一条与读缓存隔离的独立连接并 `BEGIN`。返回的句柄走 `TxHandle`
@@ -640,9 +906,15 @@ impl Target {
             Target::SqlServer { params, .. } => {
                 sqlserver_driver::begin_tx(params).map(|t| TxHandle::new(Box::new(t)))
             }
-            Target::Access { .. } | Target::Mongo { .. } => {
+            Target::Access { .. } | Target::Mongo { .. } | Target::ClickHouse { .. } => {
                 Err("该连接类型不支持用户事务".to_string())
             }
+            Target::Snowflake { .. } => Err(
+                "Snowflake 档当前只读，SQL API 也没有跨请求的事务句柄，不支持用户事务".to_string(),
+            ),
+            Target::Oracle { params, .. } => oracle_driver::OracleTx::begin(params, &self.keyed())
+                .map(|t| TxHandle::new(Box::new(t)))
+                .map_err(|e| oracle_driver::explain(&e.msg)),
         }
     }
 
@@ -666,8 +938,17 @@ impl Target {
             (Target::MySql { db, params, .. }, Job::MySql(j)) => {
                 mysql_driver::execute_job(j, params, db, stmt, max_rows)
             }
+            (Target::ClickHouse { db, params, .. }, Job::ClickHouse(j)) => {
+                clickhouse_driver::execute_job(j, params, db, stmt, max_rows)
+            }
+            (Target::Snowflake { db, params, .. }, Job::Snowflake(j)) => {
+                snowflake_driver::execute_job(j, params, db, stmt, max_rows)
+            }
             (Target::SqlServer { .. }, Job::SqlServer(j)) => {
                 sqlserver_driver::execute_job(j, stmt, max_rows)
+            }
+            (Target::Oracle { params, .. }, Job::Oracle(j)) => {
+                oracle_driver::execute_job(j, params, stmt, max_rows)
             }
             (Target::Access { .. } | Target::Mongo { .. }, _) => {
                 Err("该连接不支持执行 SQL 语句".to_string())
@@ -688,6 +969,17 @@ impl Target {
             } => sqlserver_driver::apply_changes(&self.keyed(), params, db, schema, ch),
             Target::Mongo { .. } => Err("MongoDB 连接为只读，暂不支持写回".to_string()),
             Target::Access { .. } => Err("Access 连接为只读，暂不支持写回".to_string()),
+            // ClickHouse 的 UPDATE / DELETE 是异步 mutation，且没有事务可以兜住
+            // 半截失败的写回，写回入口在这道门就收住（见 is_read_only）
+            Target::ClickHouse { .. } => {
+                Err("ClickHouse 连接为只读：该引擎没有事务，不支持网格写回".to_string())
+            }
+            Target::Snowflake { .. } => {
+                Err(snowflake_driver::WRITE_DENIED.to_string())
+            }
+            Target::Oracle { db, schema, params, .. } => {
+                oracle_driver::apply_changes(&self.keyed(), params, db, schema, ch)
+            }
         }
     }
 
@@ -720,8 +1012,18 @@ impl Target {
                 sqlserver_driver::execute_stmt(conn, &format!("CREATE DATABASE {q}"), 0)
                     .map(|_| ())
             }
+            Target::ClickHouse { conn, params, .. } => {
+                clickhouse_driver::execute_stmt(conn, params, "", &format!("CREATE DATABASE {q}"), 0)
+                    .map(|_| ())
+            }
             Target::Access { .. } | Target::Sqlite { .. } | Target::Mongo { .. } => Err(
                 "该连接类型不支持通过 DDL 新建库（SQLite 请使用「新建连接」新建库文件，Access 为只读）"
+                    .to_string(),
+            ),
+            Target::Snowflake { .. } => Err(snowflake_driver::WRITE_DENIED.to_string()),
+            // Oracle 的「库」是实例里的服务：可插拔库要 DBA 权限，不在客户端提供
+            Target::Oracle { .. } => Err(
+                "Oracle 一个连接就是一个服务，建库要 DBA 的 CREATE PLUGGABLE DATABASE 权限"
                     .to_string(),
             ),
         }
@@ -762,9 +1064,21 @@ impl Target {
                 )
                 .map(|_| ())
             }
+            Target::ClickHouse { conn, params, .. } => clickhouse_driver::execute_stmt(
+                conn,
+                params,
+                "",
+                &format!("DROP DATABASE IF EXISTS {q}"),
+                0,
+            )
+            .map(|_| ()),
             Target::Access { .. } | Target::Sqlite { .. } | Target::Mongo { .. } => Err(
                 "该连接类型不支持通过 DDL 删除库（SQLite 请到文件系统删除库文件，Access 为只读）"
                     .to_string(),
+            ),
+            Target::Snowflake { .. } => Err(snowflake_driver::WRITE_DENIED.to_string()),
+            Target::Oracle { .. } => Err(
+                "Oracle 一个连接就是一个服务，删库要 DBA 权限，daro 不提供该操作".to_string(),
             ),
         }
     }
@@ -814,8 +1128,16 @@ impl Target {
                 sqlserver_driver::execute_stmt(conn, &format!("DROP SCHEMA {q}"), 0).map(|_| ())
             }
             Target::Access { .. } | Target::Sqlite { .. } | Target::Mongo { .. }
-            | Target::MySql { .. } => Err(
-                "该连接类型没有独立的模式层（MySQL 删库请用「删除数据库」）".to_string(),
+            | Target::MySql { .. }
+            | Target::ClickHouse { .. } => Err(
+                "该连接类型没有独立的模式层（MySQL / ClickHouse 删库请用「删除数据库」）".to_string(),
+            ),
+            Target::Snowflake { .. } => Err(snowflake_driver::WRITE_DENIED.to_string()),
+            // Oracle 的模式就是用户：删模式等于 DROP USER ... CASCADE（连带删掉
+            // 该用户的全部对象），这种破坏性操作不在客户端提供
+            Target::Oracle { .. } => Err(
+                "Oracle 的模式就是用户，删除模式等于 DROP USER ... CASCADE，请到用户管理里操作"
+                    .to_string(),
             ),
         }
     }
@@ -877,6 +1199,9 @@ impl Target {
             Target::Sqlite { .. } => Job::Sqlite(sqlite_driver::create_job()),
             Target::Pg { .. } => Job::Pg(pg_driver::create_job()),
             Target::MySql { params, .. } => Job::MySql(mysql_driver::create_job(params)),
+            Target::ClickHouse { params, .. } => Job::ClickHouse(clickhouse_driver::create_job(params)),
+            Target::Snowflake { params, .. } => Job::Snowflake(snowflake_driver::create_job(params)),
+            Target::Oracle { .. } => Job::Oracle(oracle_driver::Job::new()),
             Target::SqlServer { params, .. } => {
                 Job::SqlServer(sqlserver_driver::create_job(params))
             }
@@ -922,6 +1247,24 @@ impl Target {
                 continue_on_error,
                 tx,
             ),
+            (Target::ClickHouse { db, params, .. }, Job::ClickHouse(j)) => clickhouse_driver::run_script(
+                j,
+                params,
+                db,
+                stmts,
+                clickhouse_driver::QUERY_ROW_LIMIT,
+                continue_on_error,
+                tx,
+            ),
+            (Target::Snowflake { db, params, .. }, Job::Snowflake(j)) => snowflake_driver::run_script(
+                j,
+                params,
+                db,
+                stmts,
+                snowflake_driver::QUERY_ROW_LIMIT,
+                continue_on_error,
+                tx,
+            ),
             (Target::SqlServer { .. }, Job::SqlServer(j)) => {
                 sqlserver_driver::run_script(
                     j,
@@ -931,6 +1274,14 @@ impl Target {
                     tx,
                 )
             }
+            (Target::Oracle { params, .. }, Job::Oracle(j)) => oracle_driver::run_script(
+                j,
+                params,
+                stmts,
+                oracle_driver::QUERY_ROW_LIMIT,
+                continue_on_error,
+                tx,
+            ),
             // Access 只读：脚本入口在功能区就被置灰，这里兜住直接调用。
             // Access 不支持事务（supports_tx == false），tx 必为 None，原样还回。
             (Target::Access { .. }, _) => (
@@ -971,20 +1322,28 @@ impl Target {
             | Target::MySql { .. }
             | Target::SqlServer { .. }
             | Target::Mongo { .. }
+            | Target::ClickHouse { .. }
+            | Target::Snowflake { .. }
+            | Target::Oracle { .. }
             | Target::Access { .. } => false,
         }
     }
 }
 
 /// 一次后台脚本的取消通道：各档的中断机制不同（SQLite 打自己那条连接，
-/// PG 另开连接发 cancel 请求，MySQL 另开连接发 KILL QUERY，SQL Server 只在
-/// 语句之间收手），UI 只需要「停止」按钮点下去。
+/// PG 另开连接发 cancel 请求，MySQL 另开连接发 KILL QUERY，ClickHouse 也是
+/// KILL QUERY 但按本次任务的 query_id 命中，Snowflake 按 statement handle 发
+/// REST cancel，SQL Server 只在语句之间收手），
+/// UI 只需要「停止」按钮点下去。
 #[derive(Clone)]
 pub enum Job {
     Sqlite(sqlite_driver::Job),
     Pg(pg_driver::Job),
     MySql(mysql_driver::Job),
     SqlServer(sqlserver_driver::Job),
+    ClickHouse(clickhouse_driver::Job),
+    Snowflake(snowflake_driver::Job),
+    Oracle(oracle_driver::Job),
     /// 该引擎不支持后台脚本（MongoDB）
     Unsupported,
 }
@@ -997,11 +1356,15 @@ impl Job {
             Job::Pg(j) => j.request_stop(),
             Job::MySql(j) => j.request_stop(),
             Job::SqlServer(j) => j.request_stop(),
+            Job::ClickHouse(j) => j.request_stop(),
+            Job::Snowflake(j) => j.request_stop(),
+            Job::Oracle(j) => j.request_stop(),
             Job::Unsupported => {}
         }
     }
 
-    /// 掐断正在跑的那条语句：MySQL / PG 要另开连接发请求，可能阻塞，
+    /// 掐断正在跑的那条语句：MySQL / PG / ClickHouse / Snowflake 要另发请求
+    /// （Snowflake 是 `POST /statements/{handle}/cancel`），可能阻塞，
     /// 调用方应放到后台线程。
     pub fn interrupt(&self) {
         match self {
@@ -1009,6 +1372,9 @@ impl Job {
             Job::Pg(j) => j.interrupt(),
             Job::MySql(j) => j.interrupt(),
             Job::SqlServer(j) => j.interrupt(),
+            Job::ClickHouse(j) => j.interrupt(),
+            Job::Snowflake(j) => j.interrupt(),
+            Job::Oracle(j) => j.interrupt(),
             Job::Unsupported => {}
         }
     }
@@ -1034,10 +1400,15 @@ pub fn close_named(conn: &str, kind: DbKind) {
         DbKind::SQLite => sqlite_driver::close(conn),
         DbKind::Access => access_driver::close(conn),
         DbKind::PostgreSql => pg_driver::close_prefix(conn),
-        DbKind::MySql => mysql_driver::close(conn),
+        DbKind::MySql | DbKind::MariaDb => mysql_driver::close(conn),
         DbKind::SqlServer => sqlserver_driver::close_prefix(conn),
         DbKind::MongoDb => mongo_driver::close(conn),
+        DbKind::ClickHouse => clickhouse_driver::close(conn),
+        // Snowflake 无长连接，这里只是摘掉「已探活」登记与私钥缓存
+        DbKind::Snowflake => snowflake_driver::close(conn),
         DbKind::Redis => redis_driver::close(conn),
+        // 表页 / 目录的共享句柄按连接名建，事务句柄带 #tx 后缀，一并摘掉
+        DbKind::Oracle => oracle_driver::close_prefix(conn),
     }
 }
 
@@ -1054,10 +1425,13 @@ pub fn rename_connection(old_name: &str, new_name: &str, kind: DbKind, path: &st
         // Access 句柄不带参数：关掉即可，下次取数按新名字惰性重开
         DbKind::Access => access_driver::close(old_name),
         DbKind::PostgreSql => pg_driver::close_prefix(old_name),
-        DbKind::MySql => mysql_driver::close(old_name),
+        DbKind::MySql | DbKind::MariaDb => mysql_driver::close(old_name),
         DbKind::SqlServer => sqlserver_driver::close_prefix(old_name),
         DbKind::MongoDb => mongo_driver::close(old_name),
+        DbKind::ClickHouse => clickhouse_driver::close(old_name),
+        DbKind::Snowflake => snowflake_driver::close(old_name),
         DbKind::Redis => redis_driver::close(old_name),
+        DbKind::Oracle => oracle_driver::close_prefix(old_name),
     }
 }
 
@@ -1088,12 +1462,24 @@ pub fn open_connection(conn: &Connection) -> Result<(), String> {
             let key = pg_driver::key(&conn.name, &params.dbname);
             pg_driver::open(&key, &params)
         }
-        DbKind::MySql => mysql_driver::open(&conn.name, &mysql_params(conn)),
+        DbKind::MySql | DbKind::MariaDb => mysql_driver::open(&conn.name, &mysql_params(conn)),
+        // ClickHouse 与 MySQL 同构：一条连接看全部库，按连接名登记
+        DbKind::ClickHouse => {
+            let params = clickhouse_params(conn, &conn.database);
+            clickhouse_driver::open(&conn.name, &params)
+        }
         DbKind::SqlServer => {
             sqlserver_driver::open(&conn.name, &sqlserver_params(conn, &conn.database))
         }
         DbKind::MongoDb => mongo_driver::open(&conn.name, &mongo_params(conn)),
         DbKind::Redis => redis_driver::open(&conn.name, &redis_params(conn)),
+        DbKind::Snowflake => {
+            snowflake_driver::open(&conn.name, &snowflake_params(conn, &conn.database))
+        }
+        DbKind::Oracle => {
+            oracle_driver::open(&conn.name, &oracle_params(conn))
+                .map_err(|e| oracle_driver::explain(&e.msg))
+        }
     }
 }
 
@@ -1108,16 +1494,42 @@ pub fn probe(conn: &Connection) -> Result<(), String> {
             access_driver::probe(&catalog::access_path(conn), conn_password(conn).as_deref())
         }
         DbKind::PostgreSql => pg_driver::probe(&pg_params(conn, &conn.database)),
-        DbKind::MySql => mysql_driver::probe(&mysql_params(conn)),
+        DbKind::MySql | DbKind::MariaDb => mysql_driver::probe(&mysql_params(conn)),
         DbKind::SqlServer => sqlserver_driver::probe(&sqlserver_params(conn, &conn.database)),
         DbKind::MongoDb => mongo_driver::probe(&mongo_params(conn)),
+        DbKind::ClickHouse => clickhouse_driver::probe(&clickhouse_params(conn, &conn.database)),
         DbKind::Redis => redis_driver::probe(&redis_params(conn)),
+        DbKind::Snowflake => snowflake_driver::probe(&snowflake_params(conn, &conn.database)),
+        DbKind::Oracle => {
+            oracle_driver::probe(&oracle_params(conn)).map_err(|e| oracle_driver::explain(&e.msg))
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MariaDB 借 MySQL 的驱动落点：注册表键必须和 MySQL 用同一个连接名（一条
+    /// 句柄，不能按方言裂成两条），但 `kind()` 要读回 MariaDb——目录 SQL、
+    /// 表空间面板、DDL 生成都靠这个记号分叉。
+    #[test]
+    fn mariadb_reuses_the_mysql_target_but_keeps_its_dialect() {
+        let my = Connection::new("route-mysql", DbKind::MySql, "127.0.0.1", 0, "shop", "u", "p", "", true);
+        let maria = Connection::new("route-maria", DbKind::MariaDb, "127.0.0.1", 0, "shop", "u", "p", "", true);
+        let my_tg = Target::of(&my, "shop", "").expect("MySQL 该有落点");
+        let maria_tg = Target::of(&maria, "shop", "").expect("MariaDB 该有落点");
+        assert!(matches!(my_tg, Target::MySql { .. }));
+        assert!(matches!(maria_tg, Target::MySql { .. }), "MariaDB 不该另开一个落点");
+        assert_eq!(my_tg.kind(), DbKind::MySql);
+        assert_eq!(maria_tg.kind(), DbKind::MariaDb);
+        assert_eq!(my_tg.keyed(), "route-mysql");
+        assert_eq!(maria_tg.keyed(), "route-maria");
+        assert!(mysql_params(&maria).mariadb);
+        assert!(!mysql_params(&my).mariadb);
+        // 端口留空按 3306 兜底，两种方言同口
+        assert_eq!(mysql_params(&maria).port, 3306);
+    }
 
     /// 空闲期被服务端掐掉（防火墙超时、实例重启、连接被 DBA kill）：点一次
     /// 刷新就该自己重连上取到数，而不是先报一次「取数失败」再等第二下。

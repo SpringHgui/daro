@@ -333,7 +333,7 @@ pub fn object_copy_ready(conn: &crate::mock::Connection, cat: usize) -> bool {
                 && !crate::backend::is_read_only(conn.kind)
                 && matches!(
                     conn.kind,
-                    DbKind::SQLite | DbKind::PostgreSql | DbKind::MySql | DbKind::SqlServer
+                    DbKind::SQLite | DbKind::PostgreSql | DbKind::MySql | DbKind::MariaDb | DbKind::SqlServer
                 )
         }
         _ => false,
@@ -355,6 +355,7 @@ mod tests {
                 user: "u".into(),
                 password: "".into(),
                 dbname: "shop".into(),
+                mariadb: false,
             },
         };
         let ddl = "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER \
@@ -446,6 +447,7 @@ mod tests {
                 user: "u".into(),
                 password: "".into(),
                 dbname: "shop".into(),
+                mariadb: false,
             },
         };
         assert!(rename_ddl("SELECT 1", "x", &tg).is_err());

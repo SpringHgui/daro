@@ -58,11 +58,11 @@ const CAT_FUNC: u8 = 3;
 const CAT_PROC: u8 = 4;
 
 fn supports(kind: DbKind) -> bool {
-    matches!(kind, DbKind::MySql | DbKind::PostgreSql | DbKind::SQLite)
+    matches!(kind, DbKind::MySql | DbKind::MariaDb | DbKind::PostgreSql | DbKind::SQLite)
 }
 
 fn has_routines(kind: DbKind) -> bool {
-    matches!(kind, DbKind::MySql | DbKind::PostgreSql)
+    matches!(kind, DbKind::MySql | DbKind::MariaDb | DbKind::PostgreSql)
 }
 
 /// 该引擎有没有这一类对象（首屏据此收放勾选项）。
@@ -138,7 +138,7 @@ fn has_schema(kind: DbKind) -> bool {
 fn query_version(conn: &Connection, db: &str, schema: &str) -> Option<String> {
     let tg = Target::of(conn, db, schema)?;
     let sql = match conn.kind {
-        DbKind::MySql => "SELECT VERSION()",
+        DbKind::MySql | DbKind::MariaDb => "SELECT VERSION()",
         DbKind::PostgreSql => "SHOW server_version",
         DbKind::SQLite => "SELECT sqlite_version()",
         _ => return None,
@@ -1719,7 +1719,7 @@ impl StructureCompare {
         col = col.child(self.info_box(side));
         // 面板底下的说明行，撑满剩余高度，让底部按钮落在页脚
         let note = match conn_kind {
-            Some(DbKind::MySql) => "MySQL：库下面直接是表和视图。",
+            Some(DbKind::MySql | DbKind::MariaDb) => "MySQL / MariaDB：库下面直接是表和视图。",
             Some(DbKind::PostgreSql) => "PostgreSQL：按模式比较，默认 public。",
             Some(DbKind::SQLite) => "SQLite：比较连接指向的库文件。",
             _ => "",
@@ -3438,25 +3438,37 @@ fn col_name(c: &crate::DesignCol) -> String {
 fn col_def(kind: DbKind, c: &crate::DesignCol) -> String {
     let q = |n: &str| crate::design_quote(kind, n);
     let mut seg = format!("{} {}", q(c.name.trim()), crate::design_full_type(c));
+    let generated = kind.is_mysql_flavor() && !c.gen_expr.trim().is_empty();
     if !c.collation.trim().is_empty()
         && !c.collation.eq_ignore_ascii_case("default")
         && kind != DbKind::SQLite
+        // MariaDB 的 json 别名自带二进制排序，再写 COLLATE 会被拒
+        && !(kind.is_mysql_flavor() && c.ty.trim().eq_ignore_ascii_case("json"))
     {
         seg.push_str(&format!(" COLLATE {}", q(c.collation.trim())));
     }
     if c.not_null {
         seg.push_str(" NOT NULL");
     }
-    if kind == DbKind::MySql && c.auto_inc {
+    if kind.is_mysql_flavor() && c.auto_inc {
         seg.push_str(" AUTO_INCREMENT");
+    }
+    if generated {
+        seg.push_str(&format!(
+            " GENERATED ALWAYS AS ({})",
+            crate::strip_redundant_parens(&c.gen_expr)
+        ));
+        if !c.gen_kind.trim().is_empty() {
+            seg.push_str(&format!(" {}", c.gen_kind.trim()));
+        }
     }
     if kind == DbKind::PostgreSql && !c.identity.trim().is_empty() {
         seg.push_str(&format!(" GENERATED {} AS IDENTITY", c.identity.trim()));
     }
-    if !c.default.trim().is_empty() {
+    if !c.default.trim().is_empty() && !generated {
         seg.push_str(&format!(" DEFAULT {}", c.default.trim()));
     }
-    if kind == DbKind::MySql && !c.comment.trim().is_empty() {
+    if kind.is_mysql_flavor() && !c.comment.trim().is_empty() {
         seg.push_str(&format!(" COMMENT '{}'", sql_lit(c.comment.trim())));
     }
     seg
@@ -3466,7 +3478,7 @@ fn create_script(kind: DbKind, schema: &str, table: &str, meta: &crate::DesignMe
     if kind == DbKind::SQLite {
         return sqlite_create_script(table, meta, true);
     }
-    let is_mysql = kind == DbKind::MySql;
+    let is_mysql = kind.is_mysql_flavor();
     let mut sql = crate::design_create_sql_at(
         kind,
         schema,
@@ -3658,7 +3670,7 @@ fn table_diff(
     src: &crate::DesignMeta,
     dst: &crate::DesignMeta,
 ) -> TableDiff {
-    let is_mysql = kind == DbKind::MySql;
+    let is_mysql = kind.is_mysql_flavor();
     let qual = crate::design_qualify(kind, schema, table);
     let q = |n: &str| crate::design_quote(kind, n);
     let alter = |frag: &str| format!("ALTER TABLE {qual}\n  {frag};");
@@ -3685,7 +3697,7 @@ fn table_diff(
     };
     let drop_index = |name: &str| -> String {
         match kind {
-            DbKind::MySql => alter(&format!("DROP INDEX {}", q(name))),
+            DbKind::MySql | DbKind::MariaDb => alter(&format!("DROP INDEX {}", q(name))),
             DbKind::PostgreSql if !schema.trim().is_empty() => {
                 format!("DROP INDEX {}.{};", q(schema.trim()), q(name))
             }
@@ -3758,7 +3770,7 @@ fn table_diff(
             Some(b) if same_col(c, b) => {}
             Some(b) => {
                 col_chg += 1;
-                if kind == DbKind::MySql {
+                if kind.is_mysql_flavor() {
                     d.mid
                         .push(alter(&format!("MODIFY COLUMN {}", col_def(kind, c))));
                 } else {
@@ -4543,7 +4555,7 @@ fn load_table_metas(
         return Ok(HashMap::new());
     }
     match kind {
-        DbKind::MySql => load_mysql_metas(tg, &side.db),
+        DbKind::MySql | DbKind::MariaDb => load_mysql_metas(tg, &side.db),
         DbKind::PostgreSql => load_pg_metas(tg, &side.schema),
         _ => Ok(names
             .iter()
@@ -4554,6 +4566,7 @@ fn load_table_metas(
 
 struct MySqlRows {
     cols: Vec<Vec<String>>,
+    gens: Vec<Vec<String>>,
     cons: Vec<Vec<String>>,
     kcu: Vec<Vec<String>>,
     rules: Vec<Vec<String>>,
@@ -4582,6 +4595,14 @@ fn load_mysql_metas(tg: &Target, db: &str) -> Result<HashMap<String, MetaLoad>, 
              ORDER BY TABLE_NAME, CONSTRAINT_NAME"
         ),
     )?);
+    // 生成列表达式：老服务器缺该列时整条查询失败，按普通列处理
+    let gens = split_by_first(crate::meta_rows_or_empty(
+        tg,
+        &format!(
+            "SELECT TABLE_NAME, COLUMN_NAME, COALESCE(GENERATION_EXPRESSION, '') \
+             FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = '{dbl}'"
+        ),
+    ));
     let kcu = split_by_first(meta_rows_wide(
         tg,
         &format!(
@@ -4639,6 +4660,7 @@ fn load_mysql_metas(tg: &Target, db: &str) -> Result<HashMap<String, MetaLoad>, 
         };
         let rows = MySqlRows {
             cols: cols.get(&name).cloned().unwrap_or_default(),
+            gens: gens.get(&name).cloned().unwrap_or_default(),
             cons: cons.get(&name).cloned().unwrap_or_default(),
             kcu: kcu.get(&name).cloned().unwrap_or_default(),
             rules: rules.get(&name).cloned().unwrap_or_default(),
@@ -4654,12 +4676,37 @@ fn load_mysql_metas(tg: &Target, db: &str) -> Result<HashMap<String, MetaLoad>, 
 /// 解析口径与 `read_mysql_design` 逐项一致，只是行是从整库结果里按表切出来的。
 fn mysql_meta_from_rows(r: MySqlRows) -> crate::DesignMeta {
     let mut meta = crate::DesignMeta::default();
+    // MariaDB 的 JSON 别名 = longtext + 二进制排序 + 与列同名的 json_valid 检查，
+    // 判定口径与设计器共用同一份；命中的检查不再作为独立约束回写。
+    let json_alias: HashSet<String> = r
+        .checks
+        .iter()
+        .filter(|row| {
+            row.len() >= 2
+                && crate::is_json_alias_check(&row[0], crate::strip_redundant_parens(&row[1]))
+        })
+        .map(|row| row[0].clone())
+        .collect();
+    let gen_expr: HashMap<String, String> = r
+        .gens
+        .iter()
+        .filter(|row| row.len() >= 2 && !row[1].trim().is_empty())
+        .map(|row| (row[0].clone(), row[1].trim().to_string()))
+        .collect();
     for row in r.cols {
         if row.len() < 8 {
             continue;
         }
-        let (ty, len, dec) = crate::split_column_type(&row[1]);
+        let (mut ty, len, dec) = crate::split_column_type(&row[1]);
         let extra = row[6].to_ascii_lowercase();
+        if ty == "longtext" && json_alias.contains(&row[0]) && crate::is_bin_collation(&row[5]) {
+            ty = "json".into();
+        }
+        let gen_raw = if extra.contains("generated") {
+            gen_expr.get(&row[0]).cloned().unwrap_or_default()
+        } else {
+            String::new()
+        };
         let mut default = row[3].clone();
         if let Some(pos) = extra.find("on update ") {
             if !default.trim().is_empty() {
@@ -4679,6 +4726,14 @@ fn mysql_meta_from_rows(r: MySqlRows) -> crate::DesignMeta {
             default,
             collation: row[5].clone(),
             identity: String::new(),
+            gen_expr: gen_raw.trim().to_string(),
+            gen_kind: if extra.contains("stored") {
+                "STORED".into()
+            } else if extra.contains("virtual") {
+                "VIRTUAL".into()
+            } else {
+                String::new()
+            },
         });
     }
 
@@ -4758,6 +4813,9 @@ fn mysql_meta_from_rows(r: MySqlRows) -> crate::DesignMeta {
 
     for row in r.checks {
         if row.len() < 2 {
+            continue;
+        }
+        if json_alias.contains(&row[0]) {
             continue;
         }
         meta.checks.push(crate::DesignPair {
@@ -4957,6 +5015,8 @@ fn pg_meta_from_rows(r: PgRows) -> crate::DesignMeta {
             comment: row[4].clone(),
             default: row[3].clone(),
             collation: row[5].clone(),
+            gen_expr: String::new(),
+            gen_kind: String::new(),
             identity: match row[6].as_str() {
                 "a" => "ALWAYS".into(),
                 "d" => "BY DEFAULT".into(),
@@ -5083,7 +5143,7 @@ fn load_views(
                 )
             }
         }
-        DbKind::MySql => format!(
+        DbKind::MySql | DbKind::MariaDb => format!(
             "SELECT TABLE_NAME, COALESCE(VIEW_DEFINITION, '') \
              FROM information_schema.views WHERE TABLE_SCHEMA = '{}'",
             sql_lit(&side.db)
@@ -5246,7 +5306,7 @@ fn routine_retarget(
     defs.iter()
         .map(|d| match kind {
             DbKind::PostgreSql => pg_qualifier_swap(d, src_schema, dst_schema),
-            DbKind::MySql => mysql_view_body(d, src_db, dst_db),
+            DbKind::MySql | DbKind::MariaDb => mysql_view_body(d, src_db, dst_db),
             _ => d.clone(),
         })
         .map(|d| ensure_semi(&d))
@@ -5276,7 +5336,7 @@ fn routine_drop(
     };
     let qual = match kind {
         DbKind::PostgreSql => crate::design_qualify(kind, schema, name),
-        DbKind::MySql if !db.trim().is_empty() => format!(
+        DbKind::MySql | DbKind::MariaDb if !db.trim().is_empty() => format!(
             "{}.{}",
             crate::design_quote(kind, db),
             crate::design_quote(kind, name)
@@ -5540,7 +5600,7 @@ fn compare_objects(
                 } else {
                     None
                 };
-                let items = table_items(kind == DbKind::MySql, &name, src_meta, dst_meta);
+                let items = table_items(kind.is_mysql_flavor(), &name, src_meta, dst_meta);
                 let mut obj = match (src_meta, dst_meta) {
                     (Some(a), None) => {
                         let owner = a.options.owner.trim();
@@ -5639,7 +5699,7 @@ fn compare_objects(
                         warnings.push(format!("{name} 读不到源端视图定义（可能缺权限）"));
                         failed_obj(cat, &name, "读不到视图定义（可能缺权限）")
                     } else {
-                        let body = if kind == DbKind::MySql {
+                        let body = if kind.is_mysql_flavor() {
                             mysql_view_body(&a, &src.db, &dst.db)
                         } else {
                             a.clone()
@@ -5669,7 +5729,7 @@ fn compare_objects(
                     items: Vec::new(),
                 },
                 (Some(a), Some(b)) => {
-                    let body = if kind == DbKind::MySql {
+                    let body = if kind.is_mysql_flavor() {
                         mysql_view_body(&a, &src.db, &dst.db)
                     } else {
                         a.clone()
@@ -5854,13 +5914,17 @@ fn cat_icon(cat: u8) -> ZedIcon {
 
 fn kind_title(kind: DbKind) -> &'static str {
     match kind {
-        DbKind::MySql => "MySQL",
+        DbKind::MySql | DbKind::MariaDb => "MySQL",
         DbKind::PostgreSql => "PostgreSQL",
         DbKind::SQLite => "SQLite",
         DbKind::SqlServer => "SQL Server",
         DbKind::Access => "Access",
         DbKind::MongoDb => "MongoDB",
         DbKind::Redis => "Redis",
+        DbKind::ClickHouse => "ClickHouse",
+        // 驱动只读 / 暂未接入，标题照实写，落到写 DDL 那一步会由驱动拒绝
+        DbKind::Snowflake => "Snowflake",
+        DbKind::Oracle => "Oracle",
     }
 }
 

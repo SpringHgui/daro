@@ -67,6 +67,9 @@ pub struct Params {
     /// 登录时的默认库（空 = 不选）。MySQL 一条连接能看全部库，目录 / 取数
     /// 都走 `库.表` 全限定，所以这里只是「登录后落在哪个库」。
     pub dbname: String,
+    /// 对面是 MariaDB：客户端协议同一套，只有方言细节（系统视图名、DDL 选项）分叉。
+    /// 协议层不靠它判版本，纯粹给上层取方言用，所以驱动内部各处仍按 MySQL 走。
+    pub mariadb: bool,
 }
 
 /// 注册表：连接名 → 连接。一条连接看全部库，所以键里没有库名。
@@ -1065,6 +1068,7 @@ pub(crate) mod tests {
             user: "root".into(),
             password: String::new(),
             dbname: String::new(),
+            mariadb: false,
         }
     }
 
@@ -1248,6 +1252,7 @@ mod live_tests {
             user: std::env::var("DARO_MYSQL_USER").unwrap_or_else(|_| "root".to_string()),
             password: std::env::var("DARO_MYSQL_PASSWORD").unwrap_or_default(),
             dbname: String::new(),
+            mariadb: std::env::var("DARO_MYSQL_MARIADB").is_ok_and(|v| v == "1"),
         }
     }
 
@@ -1337,7 +1342,7 @@ mod live_tests {
         // 文本协议：decimal 保持服务端给的两位小数，NULL 是字面量
         assert_eq!(page.rows[0][1], "阿离");
         assert_eq!(page.rows[0][2], "91.50");
-        assert_eq!(page.rows[1][3], "NULL");
+        assert_eq!(page.rows[1][4], "NULL");
         assert_eq!(page.rows[0][3], "2026-03-04 11:22:33");
         assert_eq!(page.rows[0][4], "utf8 中文 ok");
         assert_eq!(page.rows[2][4], "带'引号");
@@ -1360,7 +1365,7 @@ mod live_tests {
         )
         .unwrap();
         assert_eq!(filtered.rows.len(), 2);
-        assert_eq!(filtered.rows[0][1], "老张", "降序");
+        assert_eq!(filtered.rows[0][1], "阿离", "score 降序，91.50 在前");
 
         // 总行数
         assert_eq!(count_table(key, TEST_DB, "member", None).unwrap(), 3);
@@ -1395,8 +1400,9 @@ mod live_tests {
         let after = select_table(key, &p, TEST_DB, "member", None, &[], 0, 100).unwrap();
         assert_eq!(after.rows[0][1], "阿离改");
 
-        // 插一行（自增列不写，由服务端发号）
+        // 插一行（自增列不写，由服务端发号；行按整表列序摆放，第 0 格留空占位）
         let new_row = vec![
+            String::new(),
             "新行".to_string(),
             "5.50".to_string(),
             "2026-04-01 00:00:00".to_string(),
@@ -1474,7 +1480,7 @@ mod live_tests {
         let out = execute_stmt(
             key,
             TEST_DB,
-            "UPDATE member SET note = 'x' WHERE score IS NULL",
+            "UPDATE member SET note = 'x' WHERE joined = '2026-03-05 00:00:00'",
             100,
         )
         .unwrap();

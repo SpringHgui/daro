@@ -85,7 +85,7 @@ impl std::fmt::Display for DumpError {
 pub fn supports(kind: DbKind) -> bool {
     matches!(
         kind,
-        DbKind::SQLite | DbKind::PostgreSql | DbKind::MySql | DbKind::SqlServer
+        DbKind::SQLite | DbKind::PostgreSql | DbKind::MySql | DbKind::MariaDb | DbKind::SqlServer
     )
 }
 
@@ -450,7 +450,7 @@ fn write_header(
     ))?;
     sink.line("")?;
     match kind {
-        DbKind::MySql => {
+        DbKind::MySql | DbKind::MariaDb => {
             sink.line("SET NAMES utf8mb4;")?;
             sink.line("SET FOREIGN_KEY_CHECKS = 0;")?;
         }
@@ -475,7 +475,7 @@ fn write_header(
 
 fn write_footer(sink: &mut Sink, kind: DbKind) -> Result<(), DumpError> {
     match kind {
-        DbKind::MySql => sink.line("SET FOREIGN_KEY_CHECKS = 1;")?,
+        DbKind::MySql | DbKind::MariaDb => sink.line("SET FOREIGN_KEY_CHECKS = 1;")?,
         DbKind::SQLite => sink.line("COMMIT;")?,
         _ => {}
     }
@@ -908,7 +908,7 @@ fn literal(cell: &str, numeric: bool, kind: DbKind) -> String {
     {
         return t.to_string();
     }
-    let mut value = if kind == DbKind::MySql {
+    let mut value = if kind.is_mysql_flavor() {
         cell.replace('\\', "\\\\")
     } else {
         cell.to_string()

@@ -368,7 +368,7 @@ pub fn qualified_name(kind: DbKind, schema: &str, table: &str) -> String {
 
 fn quote_ident(kind: DbKind, name: &str) -> String {
     match kind {
-        DbKind::MySql => format!("`{}`", name.replace('`', "``")),
+        DbKind::MySql | DbKind::MariaDb | DbKind::ClickHouse => format!("`{}`", name.replace('`', "``")),
         _ => format!("\"{}\"", name.replace('"', "\"\"")),
     }
 }

@@ -287,7 +287,7 @@ impl Default for FilterState {
 
 fn quote_ident(kind: DbKind, name: &str) -> String {
     match kind {
-        DbKind::MySql => format!("`{name}`"),
+        DbKind::MySql | DbKind::MariaDb | DbKind::ClickHouse => format!("`{name}`"),
         _ => format!("\"{name}\""),
     }
 }

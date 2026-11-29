@@ -29,8 +29,8 @@ use crate::backend;
 use crate::db_types::ColMeta;
 use crate::mock::{self, Connection, DbKind};
 use crate::{
-    access_driver, mongo_driver, mysql_driver, pg_driver, redis_driver, sqlite_driver,
-    sqlserver_driver,
+    access_driver, clickhouse_driver, mongo_driver, mysql_driver, oracle_driver, pg_driver,
+    redis_driver, snowflake_driver, sqlite_driver, sqlserver_driver,
 };
 
 /// 瞬时失败补一轮的间隔。
@@ -452,10 +452,18 @@ pub fn has_category(kind: DbKind, cat: usize) -> bool {
         return cat == 0;
     }
     match cat {
-        // 只有 PG 有真正的 MATERIALIZED VIEW（MySQL / SQL Server / Mongo 没有）
-        2 => kind == DbKind::PostgreSql,
-        // SQLite / MongoDB / Redis 没有存储例程
-        3 => matches!(kind, DbKind::MySql | DbKind::PostgreSql | DbKind::SqlServer),
+        // 实体化视图：PG / ClickHouse / Oracle 有（MySQL / SQL Server / Mongo 没有）
+        2 => matches!(kind, DbKind::PostgreSql | DbKind::ClickHouse | DbKind::Oracle),
+        // SQLite / MongoDB / Redis / ClickHouse 没有存储例程
+        3 => matches!(
+            kind,
+            DbKind::MySql
+                | DbKind::MariaDb
+                | DbKind::PostgreSql
+                | DbKind::SqlServer
+                | DbKind::Snowflake
+                | DbKind::Oracle
+        ),
         _ => true,
     }
 }
@@ -467,7 +475,9 @@ pub fn schemas(conn: &Connection, db: &str) -> &'static [&'static str] {
     if !backend::is_real_conn(conn) {
         return mock::schemas(conn.kind);
     }
-    if conn.kind != DbKind::PostgreSql {
+    // 只有带真实模式层的引擎才查库：PG / Snowflake / Oracle（模式 = 用户）。
+    // 其余（MySQL / SQL Server 走各自的分支，SQLite / Access 没有模式层）留 mock。
+    if !matches!(conn.kind, DbKind::PostgreSql | DbKind::Snowflake | DbKind::Oracle) {
         return mock::schemas(conn.kind);
     }
     get(&SCHEMAS_CACHE, &schemas_key(&conn.name, db)).unwrap_or_else(|| {
@@ -480,7 +490,9 @@ pub fn schemas(conn: &Connection, db: &str) -> &'static [&'static str] {
 /// 选中一个还没「打开」的库时顺手数模式，不能把加载排起来——否则库行
 /// 立刻转圈，看起来像选一下就自动打开了（issue #22）。
 pub fn cached_schemas(conn: &Connection, db: &str) -> Option<&'static [&'static str]> {
-    if !backend::is_real_conn(conn) || conn.kind != DbKind::PostgreSql {
+    if !backend::is_real_conn(conn)
+        || !matches!(conn.kind, DbKind::PostgreSql | DbKind::Snowflake | DbKind::Oracle)
+    {
         return Some(mock::schemas(conn.kind));
     }
     get(&SCHEMAS_CACHE, &schemas_key(&conn.name, db))
@@ -573,7 +585,11 @@ pub(crate) fn query_databases(conn: &Connection) -> Result<Vec<String>, String> 
             Ok(vec![access_db_name(&path)])
         }
         // MySQL 一条连接看全部库，SHOW DATABASES 直接出清单
-        DbKind::MySql => mysql_driver::try_list_databases(&backend::mysql_params(conn)),
+        DbKind::MySql | DbKind::MariaDb => mysql_driver::try_list_databases(&backend::mysql_params(conn)),
+        // ClickHouse 同理：一条 HTTP 通道看全部库
+        DbKind::ClickHouse => {
+            clickhouse_driver::try_list_databases(&backend::clickhouse_params(conn, ""))
+        }
         // SQL Server 的登录库只是默认落点，库清单走 sys.databases
         DbKind::SqlServer => {
             sqlserver_driver::try_list_databases(
@@ -585,7 +601,15 @@ pub(crate) fn query_databases(conn: &Connection) -> Result<Vec<String>, String> 
             let params = backend::mongo_params(conn);
             mongo_driver::list_databases(&conn.name, &params)
         }
-        // Redis 的「库」是 db0 / db1…，键数顺带给树节点做角标
+        // Snowflake 也是「一条账号看全部库」：SHOW DATABASES 不占计算仓库
+        DbKind::Snowflake => {
+            snowflake_driver::try_list_databases(&backend::snowflake_params(conn, ""))
+        }
+        // Oracle 的「库」节点就是登录所落的服务 / 实例，一条会话只有一项
+        DbKind::Oracle => {
+            let params = backend::oracle_params(conn);
+            oracle_driver::dict(&conn.name, &params, |c| oracle_driver::try_list_databases(c))
+        }
         DbKind::Redis => {
             let params = backend::redis_params(conn);
             Ok(redis_driver::list_namespaces(&conn.name, &params)?
@@ -599,11 +623,21 @@ pub(crate) fn query_databases(conn: &Connection) -> Result<Vec<String>, String> 
 
 pub(crate) fn query_schemas(conn: &Connection, db: &str) -> Result<Vec<String>, String> {
     match conn.kind {
-        // MySQL / Access / MongoDB / Redis 没有模式层：库下面直接是对象
-        DbKind::MySql | DbKind::Access | DbKind::MongoDb | DbKind::Redis => Ok(Vec::new()),
+        // MySQL / Access / MongoDB / Redis / ClickHouse 没有模式层：库下面直接是对象
+        DbKind::MySql | DbKind::MariaDb | DbKind::Access | DbKind::MongoDb | DbKind::Redis | DbKind::ClickHouse => {
+            Ok(Vec::new())
+        }
         DbKind::SqlServer => {
             let params = backend::sqlserver_params(conn, db);
             sqlserver_driver::try_list_schemas(&conn.name, &params)
+        }
+        DbKind::Snowflake => {
+            let params = backend::snowflake_params(conn, db);
+            snowflake_driver::try_list_schemas(&params, db)
+        }
+        DbKind::Oracle => {
+            let params = backend::oracle_params(conn);
+            oracle_driver::dict(&conn.name, &params, |c| oracle_driver::try_list_schemas(c))
         }
         _ => pg_conn(conn, db).and_then(|k| pg_driver::try_list_schemas(&k)),
     }
@@ -620,7 +654,7 @@ pub(crate) fn query_objects(conn: &Connection, db: &str, schema: &str, cat: usiz
                 _ => Ok(Vec::new()),
             }
         }
-        DbKind::MySql => {
+        DbKind::MySql | DbKind::MariaDb => {
             let params = backend::mysql_params(conn);
             match cat {
                 0 => mysql_driver::try_list_tables(&params, db),
@@ -655,7 +689,39 @@ pub(crate) fn query_objects(conn: &Connection, db: &str, schema: &str, cat: usiz
                 _ => Ok(Vec::new()),
             }
         }
+        // ClickHouse 的表 / 视图 / 物化视图全在 system.tables 里按 engine 区分，
+        // 没有存储例程这一类
+        DbKind::ClickHouse => {
+            let params = backend::clickhouse_params(conn, db);
+            match cat {
+                0 => clickhouse_driver::try_list_tables(&params, db),
+                1 => clickhouse_driver::try_list_views(&params, db),
+                2 => clickhouse_driver::try_list_matviews(&params, db),
+                _ => Ok(Vec::new()),
+            }
+        }
         DbKind::Redis => Ok(Vec::new()),
+        // Snowflake 的对象挂在模式节点下，目录按模式收口（见 in_schema）
+        DbKind::Snowflake => {
+            let params = backend::snowflake_params(conn, db);
+            match cat {
+                0 => snowflake_driver::try_list_tables(&params, db, schema),
+                1 => snowflake_driver::try_list_views(&params, db, schema),
+                3 => snowflake_driver::try_list_routines(&params, db, schema),
+                _ => Ok(Vec::new()),
+            }
+        }
+        // Oracle 的对象挂在模式（= 用户）下，同义词 / 序列不在树的分类里
+        DbKind::Oracle => {
+            let params = backend::oracle_params(conn);
+            oracle_driver::dict(&conn.name, &params, move |c| match cat {
+                0 => oracle_driver::try_list_tables(c, schema),
+                1 => oracle_driver::try_list_views(c, schema),
+                2 => oracle_driver::try_list_matviews(c, schema),
+                3 => oracle_driver::try_list_routines(c, schema),
+                _ => Ok(Vec::new()),
+            })
+        }
         _ => {
             let k = pg_conn(conn, db)?;
             let s = pg_schema(schema);
@@ -686,7 +752,7 @@ fn query_columns(conn: &Connection, db: &str, schema: &str, table: &str) -> Resu
             let k = pg_conn(conn, db)?;
             pg_driver::try_table_columns(&k, pg_schema(schema), table)
         }
-        DbKind::MySql => {
+        DbKind::MySql | DbKind::MariaDb => {
             let params = backend::mysql_params(conn);
             mysql_driver::try_table_columns(&params, db, table)
         }
@@ -699,7 +765,21 @@ fn query_columns(conn: &Connection, db: &str, schema: &str, table: &str) -> Resu
             let params = backend::mongo_params(conn);
             mongo_driver::sample_columns(&conn.name, &params, db, table)
         }
+        DbKind::ClickHouse => {
+            let params = backend::clickhouse_params(conn, db);
+            clickhouse_driver::try_table_columns(&params, db, table)
+        }
         DbKind::Redis => Ok(Vec::new()),
+        DbKind::Snowflake => {
+            let params = backend::snowflake_params(conn, db);
+            snowflake_driver::try_table_columns(&params, db, schema, table)
+        }
+        DbKind::Oracle => {
+            let params = backend::oracle_params(conn);
+            oracle_driver::dict(&conn.name, &params, move |c| {
+                oracle_driver::try_table_columns(c, schema, table)
+            })
+        }
     }
 }
 
@@ -733,7 +813,7 @@ fn query_table_parts(
                  ORDER BY 2"
             )
         }
-        DbKind::MySql => {
+        DbKind::MySql | DbKind::MariaDb => {
             let db = db.replace('\'', "''");
             let table = table.replace('\'', "''");
             format!(
@@ -810,6 +890,33 @@ fn query_table_parts(
         }
         // MongoDB / Redis 没有索引 / 约束这一层（Mongo 的索引先不进树）
         DbKind::MongoDb | DbKind::Redis => return Ok(TableParts::default()),
+        // ClickHouse 的跳数索引 / 主键只写在 CREATE TABLE 里，系统表没有可查的
+        // 索引清单（24.8 无 system.table_indices），树里这几组留空
+        DbKind::ClickHouse => return Ok(TableParts::default()),
+        // Snowflake 的「索引」是隐式微分区，没有可命名的索引对象；主键 / 外键
+        // 只是约束，SHOW 出来的列名与这里的双列口径不符，先留空
+        DbKind::Snowflake => return Ok(TableParts::default()),
+        // Oracle 的索引 / 约束 / 触发器分别挂在 ALL_INDEXES / ALL_CONSTRAINTS /
+        // ALL_TRIGGERS 上，拼不成一条 UNION ALL 的方言口径，走驱动分次取回
+        DbKind::Oracle => {
+            let params = backend::oracle_params(conn);
+            let (indexes, fks, uniques, checks, triggers) = oracle_driver::dict(
+                &conn.name,
+                &params,
+                move |c| oracle_driver::try_table_parts(c, schema, table),
+            )?;
+            let mut rows: Vec<Vec<String>> = Vec::new();
+            for (kind, names) in [
+                ("index", indexes),
+                ("fk", fks),
+                ("unique", uniques),
+                ("check", checks),
+                ("trigger", triggers),
+            ] {
+                rows.extend(names.into_iter().map(|n| vec![kind.to_string(), n]));
+            }
+            return Ok(parts_from_rows(&rows));
+        }
     };
     let out = tg.execute(&sql, 10_000)?;
     Ok(parts_from_rows(&out.select.map(|p| p.rows).unwrap_or_default()))

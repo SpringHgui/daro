@@ -121,7 +121,7 @@ pub fn statement(tg: &Target, op: TableOp, table: &str, new_name: &str, kind: Ob
             let to = tg.quote(new_name);
             match tg.kind() {
                 // MySQL 的 RENAME TABLE 两侧都要带库名，否则可能落到连接默认的库里
-                DbKind::MySql => format!("RENAME TABLE {name} TO {}{to}", tg.qualified_prefix()),
+                DbKind::MySql | DbKind::MariaDb => format!("RENAME TABLE {name} TO {}{to}", tg.qualified_prefix()),
                 _ => format!("ALTER TABLE {name} RENAME TO {to}"),
             }
         }

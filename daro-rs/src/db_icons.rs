@@ -59,6 +59,10 @@ static ENGINE_TILES: LazyLock<HashMap<&'static str, Arc<Image>>> = LazyLock::new
         ("sqlite", &include_bytes!("../assets/icons/engines/sqlite.svg")[..]),
         ("mariadb", &include_bytes!("../assets/icons/engines/mariadb.svg")[..]),
         ("mongodb", &include_bytes!("../assets/icons/engines/mongodb.svg")[..]),
+        (
+            "clickhouse",
+            &include_bytes!("../assets/icons/engines/clickhouse.svg")[..],
+        ),
         ("redis", &include_bytes!("../assets/icons/engines/redis.svg")[..]),
         (
             "snowflake",
@@ -132,12 +136,16 @@ pub fn logo(size: f32) -> AnyElement {
 pub fn asset_id(kind: DbKind) -> &'static str {
     match kind {
         DbKind::MySql => "mysql",
+        DbKind::MariaDb => "mariadb",
+        DbKind::Oracle => "oracle",
         DbKind::PostgreSql => "postgresql",
         DbKind::SqlServer => "sqlserver",
         DbKind::SQLite => "sqlite",
         DbKind::Access => "access",
         DbKind::MongoDb => "mongodb",
+        DbKind::ClickHouse => "clickhouse",
         DbKind::Redis => "redis",
+        DbKind::Snowflake => "snowflake",
     }
 }
 

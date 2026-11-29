@@ -45,7 +45,7 @@ pub fn gutter_color(dark: bool) -> Hsla {
 /// `` `db`.`table` ``；没有模式层（或设计师没带出模式）只引表名。
 pub fn qualify(kind: DbKind, schema: &str, table: &str) -> String {
     let q = |n: &str| {
-        if matches!(kind, DbKind::MySql) {
+        if matches!(kind, DbKind::MySql | DbKind::MariaDb) {
             format!("`{n}`")
         } else {
             format!("\"{n}\"")
@@ -131,7 +131,7 @@ pub fn design_change_sql(kind: DbKind, schema: &str, table: &str, ds: &DesignerS
     if !crate::design_dirty(ds) {
         return String::new();
     }
-    let is_mysql = matches!(kind, DbKind::MySql);
+    let is_mysql = matches!(kind, DbKind::MySql | DbKind::MariaDb);
     let is_pg = matches!(kind, DbKind::PostgreSql);
     let qual = qualify(kind, schema, table);
     let q = |n: &str| {
@@ -287,7 +287,7 @@ pub fn design_change_sql(kind: DbKind, schema: &str, table: &str, ds: &DesignerS
     }
     // 触发器 / 规则段：参考界面的更改脚本永远带——有真实行出生成的语句，
     // 没有（或行还空着）就出空模板；规则只有 PostgreSQL 有。
-    if matches!(kind, DbKind::MySql | DbKind::PostgreSql | DbKind::SqlServer) {
+    if matches!(kind, DbKind::MySql | DbKind::MariaDb | DbKind::PostgreSql | DbKind::SqlServer) {
         let trig = crate::design_triggers_sql_at(kind, schema, table, &ds.triggers);
         if trig.is_empty() {
             let t = trigger_template(kind, schema, table, ds.triggers.first());
@@ -356,7 +356,7 @@ fn trigger_template(kind: DbKind, schema: &str, table: &str, row: Option<&crate:
             };
             format!("{head}\nFOR EACH {each}\n{tail}")
         }
-        DbKind::MySql => {
+        DbKind::MySql | DbKind::MariaDb => {
             let ev = t
                 .events
                 .split(',')

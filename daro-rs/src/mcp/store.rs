@@ -72,13 +72,19 @@ fn fingerprint(conn: &Connection) -> String {
 static SEEN: LazyLock<Mutex<HashMap<String, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-const ALL_KINDS: [DbKind; 6] = [
+const ALL_KINDS: [DbKind; 10] = [
     DbKind::SQLite,
     DbKind::PostgreSql,
     DbKind::MySql,
+    // MariaDB 与 MySQL 共用驱动注册表，但 close_named 按引擎找句柄，漏掉它
+    // 会让改过参数的 MariaDB 连接继续用旧句柄（旧凭据）应答。
+    DbKind::MariaDb,
     DbKind::SqlServer,
     DbKind::MongoDb,
     DbKind::Redis,
+    DbKind::ClickHouse,
+    DbKind::Oracle,
+    DbKind::Snowflake,
 ];
 
 /// 工具调用前同步一次连接状态：参数变了的、从清单里删掉的，先关旧句柄。

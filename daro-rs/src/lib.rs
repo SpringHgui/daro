@@ -10,6 +10,7 @@
 pub mod access_driver;
 pub mod backend;
 pub mod catalog;
+pub mod clickhouse_driver;
 pub mod daemon;
 pub mod db_types;
 // 导出编码是纯数据层（不碰 gpui）：驱动测试里要核对导出的 INSERT 方言。
@@ -21,8 +22,10 @@ pub mod mcp;
 pub mod mock;
 pub mod mongo_driver;
 pub mod mysql_driver;
+pub mod oracle_driver;
 pub mod pg_driver;
 pub mod redis_driver;
+pub mod snowflake_driver;
 pub mod sqlite_driver;
 pub mod sqlserver_driver;
 

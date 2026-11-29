@@ -9,6 +9,7 @@ mod art;
 mod backend;
 mod block_win;
 mod catalog;
+mod clickhouse_driver;
 mod cell_value;
 mod combo;
 mod conn_dialog;
@@ -29,12 +30,14 @@ mod mock;
 mod move_paint_skip;
 mod menu;
 mod mysql_driver;
+mod oracle_driver;
 mod ncx_export_dialog;
 mod sqlite_driver;
 mod pg_driver;
 mod redis_driver;
 mod mongo_driver;
 mod sqlserver_driver;
+mod snowflake_driver;
 mod sql_completion;
 mod snippet;
 mod sql_format;
@@ -702,7 +705,7 @@ fn table_copy_ready(conn: &mock::Connection) -> bool {
     backend::is_real_conn(conn)
         && matches!(
             conn.kind,
-            DbKind::SQLite | DbKind::PostgreSql | DbKind::MySql | DbKind::SqlServer
+            DbKind::SQLite | DbKind::PostgreSql | DbKind::MySql | DbKind::MariaDb | DbKind::SqlServer
         )
 }
 
@@ -720,9 +723,12 @@ static EMPTY_CONN: mock::Connection = mock::Connection {
     database: String::new(),
     user: String::new(),
     password: String::new(),
+    save_password: true,
     group: String::new(),
     connected: false,
     demo: false,
+    snowflake: None,
+    oracle: None,
 };
 
 /// 数据网格的客户端布局（列宽 / 列序）。只影响本机显示，绝不写回表结构。
@@ -817,6 +823,21 @@ fn default_run_pane() -> u8 {
 
 pub(crate) fn default_ui_font() -> String {
     "Segoe UI".to_string()
+}
+
+/// 落盘用的连接清单：没勾「保存密码」的条目抹掉口令。内存里那份仍带着，
+/// 当前会话照连；下次启动口令是空的，走连接前的口令窗。
+fn persistable_conns(conns: &[mock::Connection]) -> Vec<mock::Connection> {
+    conns
+        .iter()
+        .map(|c| {
+            let mut c = c.clone();
+            if !c.save_password {
+                c.password.clear();
+            }
+            c
+        })
+        .collect()
 }
 
 /// 数据目录：`DARO_DATA_DIR` 可覆盖（开发 / 验证用），绿色版走 exe 旁的
@@ -936,6 +957,70 @@ fn est_text_w(s: &str, size: f32) -> f32 {
         * size
 }
 
+/// 网格里画出来那一层的文本：把换行/制表折成可见的 `\n` `\t`。gpui 的
+/// `truncate()` 只是 nowrap + 省略号，`\n` 照样硬换行，值里带换行就会把 22px
+/// 的行高撑破、压到下面几行（ClickHouse 日志这类多行文本必踩）。
+/// 只影响显示：复制、编辑、导出、写回都还是原值。
+fn cell_display(s: &str) -> String {
+    if !s.contains(['\n', '\r', '\t']) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut prev_cr = false;
+    for c in s.chars() {
+        match c {
+            // CRLF 算一个换行，别折成两个
+            '\n' if prev_cr => prev_cr = false,
+            '\n' | '\r' => {
+                out.push_str("\\n");
+                prev_cr = c == '\r';
+            }
+            '\t' => {
+                out.push_str("\\t");
+                prev_cr = false;
+            }
+            other => {
+                out.push(other);
+                prev_cr = false;
+            }
+        }
+    }
+    out
+}
+
+/// 工作集 → 基线行的下标对齐表（改动格上色、待应用统计都用它）。
+///
+/// 行身份唯一时按身份配对；同一身份出现多次时按出现顺序逐分配对。以前这里
+/// 是 `HashMap<键, 下标>`，重复键会被压成「全指向最后一次出现」，于是拿别人的
+/// 行当基线比 —— ClickHouse 的排序键（Timestamp, ServiceName, RequestId）在一页
+/// 里成百上千行撞同一个值，表页一打开满屏淡琥珀「待应用」，其实一格都没改。
+/// 配不上的身份留 `None`：宁可不上色，也不拿无关行当基线。
+fn grid_align_base(
+    data_keys: &[db_types::RowKey],
+    base_keys: &[db_types::RowKey],
+    data_len: usize,
+    base_len: usize,
+) -> Vec<Option<usize>> {
+    use std::collections::HashMap;
+    use std::collections::VecDeque;
+    if !data_keys.iter().any(|k| !k.is_empty()) {
+        // 没有行身份（demo / 视图）：行数一致才按下标对齐，否则没有可比对象
+        return if data_len == base_len {
+            (0..data_len).map(Some).collect()
+        } else {
+            vec![None; data_len]
+        };
+    }
+    let mut pool: HashMap<&[String], VecDeque<usize>> = HashMap::new();
+    for (i, k) in base_keys.iter().enumerate() {
+        pool.entry(k.as_slice()).or_default().push_back(i);
+    }
+    data_keys
+        .iter()
+        .map(|k| pool.get_mut(k.as_slice()).and_then(VecDeque::pop_front))
+        .collect()
+}
+
 fn blend(a: u32, b: u32, t: f32) -> u32 {
     let mix = |x: u32, y: u32| {
         let v = (x as f32 * (1. - t) + y as f32 * t).round() as u32;
@@ -955,11 +1040,13 @@ fn copy_as_insert(kind: DbKind, db: &str, schema: &str, table: &str, cols: &[&st
         return String::new();
     }
     let qcol = |name: &str| match kind {
-        DbKind::MySql | DbKind::MongoDb | DbKind::Redis => format!("`{name}`"),
+        DbKind::MySql | DbKind::MariaDb | DbKind::MongoDb | DbKind::Redis | DbKind::ClickHouse => format!("`{name}`"),
         _ => format!("\"{name}\""),
     };
     let qtable = match kind {
-        DbKind::MySql | DbKind::MongoDb | DbKind::Redis => format!("`{db}`.`{table}`"),
+        DbKind::MySql | DbKind::MariaDb | DbKind::MongoDb | DbKind::Redis | DbKind::ClickHouse => {
+            format!("`{db}`.`{table}`")
+        }
         _ => format!("\"{schema}\".\"{table}\""),
     };
     let col_list = cols.iter().map(|c| qcol(c)).collect::<Vec<_>>().join(", ");
@@ -990,11 +1077,13 @@ fn copy_as_update(kind: DbKind, db: &str, schema: &str, table: &str, cols: &[&st
         return String::new();
     }
     let qcol = |name: &str| match kind {
-        DbKind::MySql | DbKind::MongoDb | DbKind::Redis => format!("`{name}`"),
+        DbKind::MySql | DbKind::MariaDb | DbKind::MongoDb | DbKind::Redis | DbKind::ClickHouse => format!("`{name}`"),
         _ => format!("\"{name}\""),
     };
     let qtable = match kind {
-        DbKind::MySql | DbKind::MongoDb | DbKind::Redis => format!("`{db}`.`{table}`"),
+        DbKind::MySql | DbKind::MariaDb | DbKind::MongoDb | DbKind::Redis | DbKind::ClickHouse => {
+            format!("`{db}`.`{table}`")
+        }
         _ => format!("\"{schema}\".\"{table}\""),
     };
     let pk = cols[0];
@@ -1032,11 +1121,13 @@ fn copy_as_select(kind: DbKind, db: &str, schema: &str, table: &str, cols: &[&st
         return String::new();
     }
     let qcol = |name: &str| match kind {
-        DbKind::MySql | DbKind::MongoDb | DbKind::Redis => format!("`{name}`"),
+        DbKind::MySql | DbKind::MariaDb | DbKind::MongoDb | DbKind::Redis | DbKind::ClickHouse => format!("`{name}`"),
         _ => format!("\"{name}\""),
     };
     let qtable = match kind {
-        DbKind::MySql | DbKind::MongoDb | DbKind::Redis => format!("`{db}`.`{table}`"),
+        DbKind::MySql | DbKind::MariaDb | DbKind::MongoDb | DbKind::Redis | DbKind::ClickHouse => {
+            format!("`{db}`.`{table}`")
+        }
         _ => format!("\"{schema}\".\"{table}\""),
     };
     let pk = cols[0];
@@ -2033,29 +2124,22 @@ impl OpenTab {
     /// 待应用统计：(改动格数, 新增行, 删除行)。和基线比时优先按行身份对齐；
     /// demo / 无行标识的表退回同下标对齐（删行后可能把后面的行算成改动）。
     fn grid_pending(&self) -> (usize, usize, usize) {
-        use std::collections::HashMap;
         let has_key = self.row_keys.iter().any(|k| !k.is_empty());
-        let mut changed = 0;
-        if has_key {
-            let base: HashMap<&[String], usize> = self
-                .baseline_row_keys
-                .iter()
-                .enumerate()
-                .map(|(i, k)| (k.as_slice(), i))
-                .collect();
-            for (i, key) in self.row_keys.iter().enumerate() {
-                let Some(bi) = base.get(key.as_slice()) else { continue };
-                let (Some(row), Some(base_row)) = (self.data.get(i), self.baseline.get(*bi))
-                else {
-                    continue;
-                };
-                changed += row.iter().zip(base_row.iter()).filter(|(a, b)| a != b).count();
+        let changed = grid_align_base(
+            &self.row_keys,
+            &self.baseline_row_keys,
+            self.data.len(),
+            self.baseline.len(),
+        )
+        .into_iter()
+        .enumerate()
+        .map(|(i, bi)| match (self.data.get(i), bi.and_then(|b| self.baseline.get(b))) {
+            (Some(row), Some(base_row)) => {
+                row.iter().zip(base_row.iter()).filter(|(a, b)| a != b).count()
             }
-        } else if self.data.len() == self.baseline.len() {
-            for (row, base_row) in self.data.iter().zip(&self.baseline) {
-                changed += row.iter().zip(base_row.iter()).filter(|(a, b)| a != b).count();
-            }
-        }
+            _ => 0,
+        })
+        .sum();
         let deleted = if has_key {
             self.baseline_row_keys
                 .iter()
@@ -2124,6 +2208,11 @@ struct DesignCol {
     collation: String,
     /// PG「虚拟类型」：空 / ALWAYS / BY DEFAULT（MySQL 无此概念）
     identity: String,
+    /// MySQL / MariaDB 生成列的表达式（空 = 普通列）。回写 DDL 时必须带上，
+    /// 否则建出来的表把生成列退化成普通列。
+    gen_expr: String,
+    /// 生成列的物化方式：VIRTUAL / STORED（空 = 库默认，即 VIRTUAL）
+    gen_kind: String,
 }
 
 impl Default for DesignCol {
@@ -2140,6 +2229,8 @@ impl Default for DesignCol {
             default: String::new(),
             collation: String::new(),
             identity: String::new(),
+            gen_expr: String::new(),
+            gen_kind: String::new(),
         }
     }
 }
@@ -2676,6 +2767,18 @@ pub(crate) fn read_design_meta(tg: &backend::Target, table: &str) -> Result<Desi
         }
         backend::Target::Mongo { .. } => Err("MongoDB 集合没有表设计".to_string()),
         backend::Target::Access { .. } => Err("Access 连接为只读，不支持表设计".to_string()),
+        // ClickHouse 的建表要定排序键 / 分区 / 编解码，设计器暂未接入
+        backend::Target::ClickHouse { .. } => {
+            Err("ClickHouse 表设计暂未接入，请用查询页执行 DDL".to_string())
+        }
+        // Snowflake 档只读：设计器要发 DDL，驱动会在 apply 里直接拒绝
+        backend::Target::Snowflake { .. } => {
+            Err("Snowflake 表设计暂未接入，且该档只读，请在 Snowflake 自己的客户端执行 DDL".to_string())
+        }
+        // Oracle 的建表要落表空间、列注释走独立的 COMMENT 语句，设计器暂未接入
+        backend::Target::Oracle { .. } => {
+            Err("Oracle 表设计暂未接入，请用查询页执行 DDL".to_string())
+        }
     }
 }
 
@@ -3077,6 +3180,24 @@ fn fk_action(code: &str) -> String {
     .to_string()
 }
 
+/// MariaDB 用 `json` 声明列时，原厂固定生成一条与列同名的
+/// `CHECK (json_valid(\`列\`))`；命中即说明这条检查是类型别名带的，
+/// 不该再作为独立约束回写。
+fn is_json_alias_check(name: &str, clause: &str) -> bool {
+    let norm = |s: &str| s.replace('`', "").replace(' ', "").to_ascii_lowercase();
+    // 不同 MariaDB 版本的 CHECK_CLAUSE 有的带打印补上的外层括号
+    // （`((json_valid(`c`)))`），先剥掉再比，否则别名认不出来，改这一列
+    // 会把 JSON 保证写没。
+    norm(strip_redundant_parens(clause)) == format!("json_valid({})", norm(name))
+}
+
+/// 二进制排序规则（`utf8mb4_bin` / `binary` 之类）：MariaDB 的 JSON 别名
+/// 只落在这一类 longtext 上，普通 longtext 不受影响。
+fn is_bin_collation(collation: &str) -> bool {
+    let c = collation.to_ascii_lowercase();
+    c == "binary" || c.ends_with("_bin")
+}
+
 /// MySQL / MariaDB：`information_schema` 一口气读列 / 约束 / 索引 / 表注释。
 fn read_mysql_design(
     tg: &backend::Target,
@@ -3085,6 +3206,54 @@ fn read_mysql_design(
 ) -> Result<DesignMeta, String> {
     let dbl = sql_literal(db);
     let tbl = sql_literal(table);
+
+    // ── 检查约束（先读：MariaDB 的 JSON 别名要靠它判定）────────────────
+    // MySQL 8.0.16+ / 新版 MariaDB 才有该视图，旧版查不到就当没有。
+    let mut json_alias: HashSet<String> = HashSet::new();
+    let mut checks: Vec<DesignPair> = Vec::new();
+    for r in meta_rows_or_empty(
+        tg,
+        &format!(
+            "SELECT tc.CONSTRAINT_NAME, cc.CHECK_CLAUSE \
+             FROM information_schema.TABLE_CONSTRAINTS tc \
+             JOIN information_schema.CHECK_CONSTRAINTS cc \
+               ON cc.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA \
+              AND cc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME \
+             WHERE tc.TABLE_SCHEMA = '{dbl}' AND tc.TABLE_NAME = '{tbl}' \
+               AND tc.CONSTRAINT_TYPE = 'CHECK' \
+             ORDER BY tc.CONSTRAINT_NAME"
+        ),
+    ) {
+        if r.len() < 2 {
+            continue;
+        }
+        let clause = strip_redundant_parens(&r[1]).to_string();
+        // 别名自带的检查与列同名，语义由类型 json 承载；再作为独立约束回写
+        // 会撞 ERROR 1826（Duplicate CHECK constraint name）。
+        if is_json_alias_check(&r[0], &clause) {
+            json_alias.insert(r[0].clone());
+            continue;
+        }
+        checks.push(DesignPair {
+            name: r[0].clone(),
+            value: clause,
+            ..Default::default()
+        });
+    }
+
+    // 生成列表达式：老服务器缺该列时整条查询失败，按普通列处理
+    let gen_expr: HashMap<String, String> = meta_rows_or_empty(
+        tg,
+        &format!(
+            "SELECT COLUMN_NAME, COALESCE(GENERATION_EXPRESSION, '') \
+             FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = '{dbl}' AND TABLE_NAME = '{tbl}'"
+        ),
+    )
+    .into_iter()
+    .filter(|r| r.len() >= 2)
+    .map(|r| (r[0].clone(), r[1].clone()))
+    .collect();
 
     // ── 列 ──────────────────────────────────────────────────
     let col_rows = meta_rows(
@@ -3103,8 +3272,19 @@ fn read_mysql_design(
         if r.len() < 8 {
             continue;
         }
-        let (ty, len, dec) = split_column_type(&r[1]);
+        let (mut ty, len, dec) = split_column_type(&r[1]);
         let extra = r[6].to_ascii_lowercase();
+        // MariaDB 没有 JSON 类型，`json` 是 longtext + 二进制排序 +
+        // json_valid 检查的别名；三样齐全才还原成 json，否则改这一列的
+        // 任何属性都会把 JSON 保证写没。
+        if ty == "longtext" && json_alias.contains(&r[0]) && is_bin_collation(&r[5]) {
+            ty = "json".into();
+        }
+        let gen_raw = if extra.contains("generated") {
+            gen_expr.get(&r[0]).cloned().unwrap_or_default()
+        } else {
+            String::new()
+        };
         let mut default = r[3].clone();
         // ON UPDATE CURRENT_TIMESTAMP 在 EXTRA 里；模型没有独立字段，随默认值
         // 一起回写，改这一列时不丢自动更新语义。
@@ -3126,6 +3306,14 @@ fn read_mysql_design(
             default,
             collation: r[5].clone(),
             identity: String::new(),
+            gen_expr: gen_raw.trim().to_string(),
+            gen_kind: if extra.contains("stored") {
+                "STORED".into()
+            } else if extra.contains("virtual") {
+                "VIRTUAL".into()
+            } else {
+                String::new()
+            },
         });
     }
 
@@ -3236,29 +3424,8 @@ fn read_mysql_design(
         }
     }
 
-    // ── 检查约束（MySQL 8.0.16+ / 新版 MariaDB；旧版没有该视图）──
-    for r in meta_rows_or_empty(
-        tg,
-        &format!(
-            "SELECT tc.CONSTRAINT_NAME, cc.CHECK_CLAUSE \
-             FROM information_schema.TABLE_CONSTRAINTS tc \
-             JOIN information_schema.CHECK_CONSTRAINTS cc \
-               ON cc.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA \
-              AND cc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME \
-             WHERE tc.TABLE_SCHEMA = '{dbl}' AND tc.TABLE_NAME = '{tbl}' \
-               AND tc.CONSTRAINT_TYPE = 'CHECK' \
-             ORDER BY tc.CONSTRAINT_NAME"
-        ),
-    ) {
-        if r.len() < 2 {
-            continue;
-        }
-        meta.checks.push(DesignPair {
-            name: r[0].clone(),
-            value: strip_redundant_parens(&r[1]).to_string(),
-            ..Default::default()
-        });
-    }
+    // ── 检查约束（上面已随 JSON 判定读过）─────────────────────────
+    meta.checks = checks;
 
     // ── 索引（主键与唯一约束已由上面承载，不重复列出）──────────
     let idx_rows = meta_rows(
@@ -3406,6 +3573,9 @@ fn read_pg_design(
                 "d" => "BY DEFAULT".into(),
                 _ => String::new(),
             },
+            // 生成列目前只在 MySQL/MariaDB 回读，其余引擎走默认值
+            gen_expr: String::new(),
+            gen_kind: String::new(),
         });
     }
 
@@ -3643,6 +3813,8 @@ fn read_sqlite_design(
             default: r[3].clone(),
             collation: String::new(),
             identity: String::new(),
+            gen_expr: String::new(),
+            gen_kind: String::new(),
         });
     }
 
@@ -3890,7 +4062,7 @@ fn design_triggers_sql(
             continue;
         }
         match kind {
-            mock::DbKind::MySql => {
+            mock::DbKind::MySql | mock::DbKind::MariaDb => {
                 // MySQL 一个触发器只能挂一个事件，多事件按事件后缀拆成多条
                 for ev in &events {
                     let trig_name = if events.len() > 1 {
@@ -3957,7 +4129,7 @@ pub(crate) fn design_triggers_sql_at(
 ) -> Vec<String> {
     let mut out = design_triggers_sql(kind, table, triggers);
     let is_pg = matches!(kind, mock::DbKind::PostgreSql);
-    if !matches!(kind, mock::DbKind::MySql) && !schema.is_empty() {
+    if !matches!(kind, mock::DbKind::MySql | mock::DbKind::MariaDb) && !schema.is_empty() {
         for s in &mut out {
             if let Some(pos) = s.find(" ON \"") {
                 s.insert_str(pos + 5, &format!("{schema}\".\""));
@@ -4086,7 +4258,7 @@ fn design_param_blank(p: &DesignParam) -> bool {
 fn design_param_modes(kind: mock::DbKind) -> &'static [&'static str] {
     match kind {
         mock::DbKind::PostgreSql => &["IN", "OUT", "INOUT"],
-        mock::DbKind::MySql => &["IN", "OUT", "INOUT"],
+        mock::DbKind::MySql | mock::DbKind::MariaDb => &["IN", "OUT", "INOUT"],
         mock::DbKind::SqlServer => &["IN", "OUT", "OUTPUT"],
         _ => &["IN"],
     }
@@ -4724,7 +4896,7 @@ pub fn design_function_sql(
                 "CREATE OR REPLACE FUNCTION {qualified}({args})\nRETURNS {ret_ty}\nAS $fn$\n{body}\n$fn$\nLANGUAGE plpgsql;\n"
             )
         }
-        mock::DbKind::MySql => {
+        mock::DbKind::MySql | mock::DbKind::MariaDb => {
             let args = real
                 .iter()
                 .map(|p| {
@@ -4798,7 +4970,7 @@ pub fn design_function_validation(
             return Some(format!("参数「{}」的类型不能为空", p.name.trim()));
         }
         if p.mode.trim().eq_ignore_ascii_case("out")
-            && !matches!(kind, mock::DbKind::PostgreSql | mock::DbKind::MySql | mock::DbKind::SqlServer)
+            && !matches!(kind, mock::DbKind::PostgreSql | mock::DbKind::MySql | mock::DbKind::MariaDb | mock::DbKind::SqlServer)
         {
             return Some(format!("参数「{}」的 OUT 模式不被当前方言支持", p.name.trim()));
         }
@@ -4834,7 +5006,8 @@ fn design_full_type(c: &DesignCol) -> String {
         return String::new();
     }
     let len = c.len.trim();
-    if len.is_empty() || ty.contains('(') {
+    // JSON 不接受长度参数（网格新建行的默认长度是 255，带着它建表直接语法错）
+    if len.is_empty() || ty.contains('(') || matches!(ty.to_ascii_lowercase().as_str(), "json" | "jsonb") {
         return ty.to_string();
     }
     let dec = c.dec.trim();
@@ -5324,7 +5497,7 @@ fn design_triggers_gate(
         mock::DbKind::MongoDb | mock::DbKind::Redis => {
             return Some("触发器仅 MySQL / PostgreSQL / SQL Server 支持".to_string());
         }
-        mock::DbKind::MySql => {
+        mock::DbKind::MySql | mock::DbKind::MariaDb => {
             for t in &real {
                 if t.for_each.trim().starts_with('语') {
                     return Some("MySQL 触发器只能按行触发（FOR EACH ROW）".to_string());
@@ -5358,7 +5531,7 @@ fn design_triggers_validation(
                     return Some(format!("触发器「{}」的函数不能为空", t.name.trim()));
                 }
             }
-            mock::DbKind::MySql | mock::DbKind::SqlServer => {
+            mock::DbKind::MySql | mock::DbKind::MariaDb | mock::DbKind::SqlServer => {
                 if t.body.trim().is_empty() {
                     return Some(format!("触发器「{}」的主体不能为空", t.name.trim()));
                 }
@@ -5385,7 +5558,7 @@ pub(crate) fn design_dirty(ds: &DesignerState) -> bool {
 /// 设计器下发脚本里的标识符引号：MySQL 反引号、SQL Server 方括号，其余双引号。
 fn design_quote(kind: mock::DbKind, n: &str) -> String {
     match kind {
-        mock::DbKind::MySql => format!("`{n}`"),
+        mock::DbKind::MySql | mock::DbKind::MariaDb => format!("`{n}`"),
         mock::DbKind::SqlServer => format!("[{}]", n.replace(']', "]]")),
         _ => format!("\"{n}\""),
     }
@@ -5394,7 +5567,7 @@ fn design_quote(kind: mock::DbKind, n: &str) -> String {
 /// 表限定名：没有模式层的引擎（MySQL / SQLite）或没带模式时只引表名。
 fn design_qualify(kind: mock::DbKind, schema: &str, table: &str) -> String {
     let t = design_quote(kind, table);
-    if schema.trim().is_empty() || matches!(kind, mock::DbKind::MySql | mock::DbKind::SQLite) {
+    if schema.trim().is_empty() || matches!(kind, mock::DbKind::MySql | mock::DbKind::MariaDb | mock::DbKind::SQLite) {
         t
     } else {
         format!("{}.{}", design_quote(kind, schema), t)
@@ -5481,7 +5654,7 @@ fn design_col_alter(
         return Ok(Vec::new());
     }
     match kind {
-        mock::DbKind::MySql => {
+        mock::DbKind::MySql | mock::DbKind::MariaDb => {
             if c.collation != b.collation {
                 return Err(format!("列「{name}」的排序规则改动还没接（MySQL）"));
             }
@@ -5588,7 +5761,7 @@ pub(crate) fn design_apply_statements(
     table: &str,
     ds: &DesignerState,
 ) -> Result<Vec<String>, String> {
-    let is_mysql = matches!(kind, mock::DbKind::MySql);
+    let is_mysql = matches!(kind, mock::DbKind::MySql | mock::DbKind::MariaDb);
     let is_pg = matches!(kind, mock::DbKind::PostgreSql);
     let is_sqlserver = matches!(kind, mock::DbKind::SqlServer);
     let q = |n: &str| design_quote(kind, n);
@@ -5907,7 +6080,7 @@ pub(crate) fn design_apply_statements(
     };
     let drop_index = |name: &str| -> String {
         match kind {
-            mock::DbKind::MySql => alter(&format!("DROP INDEX {}", q(name))),
+            mock::DbKind::MySql | mock::DbKind::MariaDb => alter(&format!("DROP INDEX {}", q(name))),
             mock::DbKind::SqlServer => format!("DROP INDEX {} ON {qual};", q(name)),
             mock::DbKind::PostgreSql if !schema.trim().is_empty() => format!(
                 "DROP INDEX {}.{};",
@@ -6222,7 +6395,7 @@ fn design_view_statements(
                 design_view_pg_tail(&qual, &ds.options.owner, &ds.options.comment, &ds.rules);
             out.extend(split_sql_statements(&tail));
         }
-        mock::DbKind::MySql => {
+        mock::DbKind::MySql | mock::DbKind::MariaDb => {
             if ds.view_security_barrier {
                 return Err("MySQL 视图没有「安全屏障」".into());
             }
@@ -6308,7 +6481,7 @@ fn fk_schema_candidates(kind: mock::DbKind, db: &str) -> Vec<String> {
             .iter()
             .map(|s| s.to_string())
             .collect(),
-        mock::DbKind::MySql => {
+        mock::DbKind::MySql | mock::DbKind::MariaDb => {
             let mut v = vec![db.to_string()];
             v.extend(
                 ["information_schema", "mysql", "performance_schema", "sys"]
@@ -6348,6 +6521,18 @@ fn popup_anchor_for(ds: &DesignerState, sub: usize, col: usize, row: usize) -> (
 pub(crate) fn design_col_sql(is_mysql: bool, c: &DesignCol) -> String {
     let q = |n: &str| if is_mysql { format!("`{n}`") } else { format!("\"{n}\"") };
     let mut seg = format!("{} {}", q(c.name.trim()), design_full_type(c));
+    // 列级排序规则：读回来的文本列带显式 COLLATE（如二进制比较用的
+    // utf8mb4_bin），丢掉它会让重建出的表换成语句默认序，等值查询与 JOIN
+    // 的语义都跟着变。json 别名自带二进制序，二进制类型不接受 COLLATE。
+    let ty = c.ty.trim().to_ascii_lowercase();
+    let collate_ok = !matches!(
+        ty.as_str(),
+        "json" | "binary" | "varbinary" | "tinyblob" | "mediumblob" | "longblob" | "blob"
+    );
+    let coll = c.collation.trim();
+    if is_mysql && collate_ok && !coll.is_empty() && !coll.eq_ignore_ascii_case("default") {
+        seg.push_str(&format!(" COLLATE {}", q(coll)));
+    }
     if c.not_null {
         seg.push_str(" NOT NULL");
     }
@@ -6357,7 +6542,19 @@ pub(crate) fn design_col_sql(is_mysql: bool, c: &DesignCol) -> String {
     if !is_mysql && !c.identity.is_empty() {
         seg.push_str(&format!(" GENERATED {} AS IDENTITY", c.identity));
     }
-    if is_mysql && !c.default.is_empty() {
+    // 生成列：表达式必须跟列一起回写，否则建出来的是普通列（丢生成语义）。
+    // 原厂语法要求生成子句在 COMMENT 之前，且生成列没有默认值。
+    let generated = is_mysql && !c.gen_expr.trim().is_empty();
+    if generated {
+        seg.push_str(&format!(
+            " GENERATED ALWAYS AS ({})",
+            strip_redundant_parens(&c.gen_expr)
+        ));
+        if !c.gen_kind.trim().is_empty() {
+            seg.push_str(&format!(" {}", c.gen_kind.trim()));
+        }
+    }
+    if is_mysql && !generated && !c.default.is_empty() {
         seg.push_str(&format!(" DEFAULT {}", c.default));
     }
     if is_mysql && !c.comment.is_empty() {
@@ -6404,7 +6601,7 @@ fn design_create_sql_at(
     excludes: &[DesignExclude],
     rules: &[DesignRule],
 ) -> String {
-    let is_mysql = matches!(kind, mock::DbKind::MySql);
+    let is_mysql = matches!(kind, mock::DbKind::MySql | mock::DbKind::MariaDb);
     let is_pg = matches!(kind, mock::DbKind::PostgreSql);
     let is_sqlserver = matches!(kind, mock::DbKind::SqlServer);
     let q = |n: &str| if is_mysql { format!("`{n}`") } else { format!("\"{n}\"") };
@@ -6563,7 +6760,7 @@ fn design_create_sql_at(
 /// 返回指定数据库类型的常用列类型候选列表（设计器「类型」下拉用）
 fn design_type_candidates(kind: mock::DbKind) -> &'static [&'static str] {
     match kind {
-        mock::DbKind::MySql => &[
+        mock::DbKind::MySql | mock::DbKind::MariaDb => &[
             "int", "bigint", "smallint", "tinyint", "mediumint",
             "decimal", "float", "double",
             "varchar", "char", "text", "tinytext", "mediumtext", "longtext",
@@ -6593,6 +6790,15 @@ fn design_type_candidates(kind: mock::DbKind) -> &'static [&'static str] {
         ],
         mock::DbKind::MongoDb => &["string", "int", "long", "double", "decimal", "bool", "date", "object", "array", "binary", "objectId"],
         mock::DbKind::Redis => &["string", "list", "set", "zset", "hash", "stream"],
+        // ClickHouse 类型带参数（Decimal / FixedString / DateTime64）与包装
+        // （Nullable / LowCardinality / Array），下拉只给基础名，参数自己补
+        mock::DbKind::ClickHouse => &[
+            "UInt8", "UInt16", "UInt32", "UInt64", "UInt128", "UInt256",
+            "Int8", "Int16", "Int32", "Int64", "Int128", "Int256",
+            "Float32", "Float64", "Decimal", "Bool", "String", "FixedString",
+            "UUID", "Date", "Date32", "DateTime", "DateTime64", "JSON",
+            "Array", "Map", "Tuple", "Nullable", "LowCardinality", "Enum8", "Enum16",
+        ],
         // SQLite 只有 5 个存储类（类型名随意写，亲和规则决定实际存储）
         mock::DbKind::SQLite => &["INTEGER", "TEXT", "REAL", "BLOB", "NUMERIC"],
         // Access 的设计器目前只读（连接恒只读），清单留给后续接入
@@ -6600,8 +6806,29 @@ fn design_type_candidates(kind: mock::DbKind) -> &'static [&'static str] {
             "Text", "Memo", "Number", "Date/Time", "Yes/No", "Currency",
             "AutoNumber", "OLE Object", "Hyperlink", "Attachment", "GUID",
         ],
+        // Snowflake 整数 / 小数都归 NUMBER(p,s)，时间戳按时区语义分三种
+        mock::DbKind::Snowflake => &[
+            "NUMBER", "INT", "BIGINT", "SMALLINT", "FLOAT", "DOUBLE", "BOOLEAN",
+            "VARCHAR", "CHAR", "STRING", "BINARY",
+            "DATE", "TIME", "TIMESTAMP_LTZ", "TIMESTAMP_NTZ", "TIMESTAMP_TZ",
+            "VARIANT", "OBJECT", "ARRAY",
+        ],
+        mock::DbKind::Oracle => &[
+            "NUMBER", "INTEGER", "FLOAT", "BINARY_FLOAT", "BINARY_DOUBLE", "BOOLEAN",
+            "VARCHAR2", "NVARCHAR2", "CHAR", "NCHAR", "CLOB", "NCLOB", "BLOB",
+            "RAW", "LONG RAW", "DATE", "TIMESTAMP", "TIMESTAMP WITH TIME ZONE",
+            "TIMESTAMP WITH LOCAL TIME ZONE", "INTERVAL YEAR TO MONTH",
+            "INTERVAL DAY TO SECOND", "XMLTYPE",
+        ],
     }
 }
+
+/// 带 PL/SQL 体（`… IS/AS BEGIN … END;`）的对象关键字。只有出现过这些词，
+/// 后面的 `BEGIN … END` 才算「体」，体内的分号不参与拆句。
+const PLSQL_BODY_WORDS: [&str; 5] = ["TRIGGER", "PROCEDURE", "FUNCTION", "PACKAGE", "TYPE"];
+
+/// `AS` / `IS` 后面跟这些词说明在描述类型形状，不是 PL/SQL 体。
+const PLSQL_SHAPE_WORDS: [&str; 5] = ["OBJECT", "TABLE", "VARRAY", "RECORD", "UNDER"];
 
 /// 按顶层分号把 SQL 脚本拆成语句（查询页逐条出结果，同 Flutter 版
 /// `splitSqlStatements`）。词法感知：单引号 / 双引号 / 反引号 / [方括号]
@@ -7086,12 +7313,13 @@ fn same_db_file(stored: &str, target: &str) -> bool {
 
 fn query_table_name(conn: &mock::Connection, db: &str, schema: &str, table: &str) -> String {
     let q = |name: &str| match conn.kind {
-        mock::DbKind::MySql => format!("`{}`", name.replace('`', "``")),
+        mock::DbKind::MySql | mock::DbKind::MariaDb | mock::DbKind::ClickHouse => format!("`{}`", name.replace('`', "``")),
         mock::DbKind::Access => format!("[{}]", name.replace(']', "]]")),
         _ => format!("\"{}\"", name.replace('"', "\"\"")),
     };
     match conn.kind {
-        mock::DbKind::MySql => format!("{}.{}", q(db), q(table)),
+        // ClickHouse 没有模式层，限定名和 MySQL 一样是「库.表」
+        mock::DbKind::MySql | mock::DbKind::MariaDb | mock::DbKind::ClickHouse => format!("{}.{}", q(db), q(table)),
         mock::DbKind::SQLite | mock::DbKind::Access => q(table),
         _ if schema.is_empty() => q(table),
         _ => format!("{}.{}", q(schema), q(table)),
@@ -9271,7 +9499,7 @@ impl DaroApp {
             conn_colors: self.conn_colors.clone(),
             expanded: self.expanded.iter().cloned().collect(),
             visited_dbs: self.visited_dbs.iter().cloned().collect(),
-            connections: self.conns.clone(),
+            connections: persistable_conns(&self.conns),
             table_layouts: self.table_layouts.clone(),
         };
         let path = store_path();
@@ -17461,7 +17689,9 @@ impl DaroApp {
             );
             return;
         };
-        if matches!(target.kind(), DbKind::SqlServer | DbKind::MongoDb) {
+        // Oracle 的计划要两趟（EXPLAIN PLAN FOR 写 PLAN_TABLE，再由 DBMS_XPLAN
+        // 读回），单语句接口拿不到结果集，所以在入口就挡掉
+        if matches!(target.kind(), DbKind::SqlServer | DbKind::MongoDb | DbKind::Oracle) {
             prompt_dialog::open_notice(
                 self.dark,
                 "解释",
@@ -18082,7 +18312,7 @@ impl DaroApp {
         let is_mysql = self
             .conns
             .iter()
-            .any(|c| c.name == q.conn && c.kind == mock::DbKind::MySql);
+            .any(|c| c.name == q.conn && c.kind.is_mysql_flavor());
         export_result_dialog::open_export_result(
             cx.entity().clone(),
             self.dark,
@@ -18520,7 +18750,7 @@ impl DaroApp {
             .iter()
             .find(|t| t.did == did)
             .and_then(|t| self.conns.iter().find(|c| c.name == t.conn_name))
-            .is_some_and(|c| matches!(c.kind, mock::DbKind::MySql))
+            .is_some_and(|c| matches!(c.kind, mock::DbKind::MySql | mock::DbKind::MariaDb))
     }
 
     /// 索引子页：一行一个索引（名称 / 字段 / 方法 / 唯一 / 删除），底部「添加索引」。
@@ -18905,7 +19135,7 @@ impl DaroApp {
                 .conns
                 .iter()
                 .find(|c| c.name == t.conn_name)
-                .is_some_and(|c| matches!(c.kind, mock::DbKind::MySql));
+                .is_some_and(|c| matches!(c.kind, mock::DbKind::MySql | mock::DbKind::MariaDb));
             if is_mysql {
                 t.db.to_string()
             } else {
@@ -27621,7 +27851,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
                     "已保存（演示数据，不落库）"
                 };
                 if cat == 0 {
-                    design_fill_auto_index_names(conn.kind == mock::DbKind::MySql, &table, ds);
+                    design_fill_auto_index_names(conn.kind.is_mysql_flavor(), &table, ds);
                 }
                 design_align_baselines(ds);
                 ds.created = true;
@@ -27782,7 +28012,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
                 None => {
                     if cat == 0 {
                         design_fill_auto_index_names(
-                            conn.kind == mock::DbKind::MySql,
+                            conn.kind.is_mysql_flavor(),
                             &table,
                             ds,
                         );
@@ -27882,7 +28112,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
             }
             _ => tab.data.clone(),
         };
-        let is_mysql = conn.map(|c| c.kind == mock::DbKind::MySql).unwrap_or(true);
+        let is_mysql = conn.map(|c| c.kind.is_mysql_flavor()).unwrap_or(true);
         table_export_dialog::open_table_export(
             cx.entity().clone(),
             self.dark,
@@ -27935,7 +28165,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
         table_export_dialog::open_table_export(
             cx.entity().clone(),
             self.dark,
-            conn.kind == mock::DbKind::MySql,
+            conn.kind.is_mysql_flavor(),
             name.to_string(),
             columns,
             rows,
@@ -28061,7 +28291,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
         let is_mysql = self
             .conns
             .iter()
-            .any(|c| c.name == tab.conn_name && c.kind == mock::DbKind::MySql);
+            .any(|c| c.name == tab.conn_name && c.kind.is_mysql_flavor());
         export_result_dialog::open_export_result(
             cx.entity().clone(),
             self.dark,
@@ -33440,13 +33670,13 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
 
         if conn.demo {
             let rows: &[&str] = match (view, conn.kind) {
-                (ToolView::Users, DbKind::MySql) => mock::users(),
+                (ToolView::Users, DbKind::MySql | DbKind::MariaDb) => mock::users(),
                 // PG 的「用户」面板列的是集群角色（真连接查 pg_roles 同口径）
                 (ToolView::Users, DbKind::PostgreSql) => mock::pg_roles(),
                 (ToolView::Tablespace, DbKind::MySql | DbKind::PostgreSql) => {
                     mock::tablespaces(conn.kind)
                 }
-                (ToolView::Events, DbKind::MySql) => mock::events(conn.kind),
+                (ToolView::Events, DbKind::MySql | DbKind::MariaDb) => mock::events(conn.kind),
                 _ => {
                     self.tool_note = Some(tool_unsupported(view).to_string());
                     cx.notify();
@@ -33848,13 +34078,15 @@ fn tool_unsupported(view: ToolView) -> &'static str {
 /// 用户清单 MySQL 查 `mysql.user`、PostgreSQL 查 `pg_roles`。
 fn tool_sql(view: ToolView, kind: DbKind, db: &str) -> Option<String> {
     match (view, kind) {
-        (ToolView::Users, DbKind::MySql) => Some(
+        (ToolView::Users, DbKind::MySql | DbKind::MariaDb) => Some(
             "SELECT CONCAT(`User`, '@', `Host`) AS account FROM mysql.user ORDER BY `User`, `Host`"
                 .to_string(),
         ),
         (ToolView::Users, DbKind::PostgreSql) => {
             Some("SELECT rolname AS account FROM pg_roles ORDER BY rolname".to_string())
         }
+        // MariaDB 没有 `information_schema.TABLESPACES`（它只有 InnoDB 自己的
+        // INNODB_TABLESPACES，列名和语义都不同），所以表空间面板对它报「没有表空间」
         (ToolView::Tablespace, DbKind::MySql) => Some(
             "SELECT TABLESPACE_NAME AS name FROM information_schema.TABLESPACES \
              ORDER BY TABLESPACE_NAME"
@@ -33863,7 +34095,7 @@ fn tool_sql(view: ToolView, kind: DbKind, db: &str) -> Option<String> {
         (ToolView::Tablespace, DbKind::PostgreSql) => {
             Some("SELECT spcname AS name FROM pg_tablespace ORDER BY spcname".to_string())
         }
-        (ToolView::Events, DbKind::MySql) => {
+        (ToolView::Events, DbKind::MySql | DbKind::MariaDb) => {
             // 库名是用户数据，按字符串字面量转义（单引号双写）。
             let db = db.replace('\'', "''");
             Some(format!(
@@ -37371,22 +37603,10 @@ impl DaroApp {
         let order = visible_data_order(t);
         let rows = order.len() + t.inserted.len();
         let dirty = t.dirty();
-        // 与基线对齐（改动格上色用）：优先按行身份；demo / 无行标识的表
-        // 退回同下标对齐。行数变了（删过行）就没有可比对象，不标改动格。
-        let base_of: Vec<Option<usize>> = if t.row_keys.iter().any(|k| !k.is_empty()) {
-            let mut map = std::collections::HashMap::with_capacity(t.baseline_row_keys.len());
-            for (i, k) in t.baseline_row_keys.iter().enumerate() {
-                map.insert(k.as_slice(), i);
-            }
-            t.row_keys
-                .iter()
-                .map(|k| map.get(k.as_slice()).copied())
-                .collect()
-        } else if t.data.len() == t.baseline.len() {
-            (0..t.data.len()).map(Some).collect()
-        } else {
-            vec![None; t.data.len()]
-        };
+        // 与基线对齐（改动格上色用）：优先按行身份，重复身份按出现顺序逐对；
+        // demo / 无行标识的表退回同下标对齐。行数变了（删过行）就没有可比对象，
+        // 不标改动格。
+        let base_of = grid_align_base(&t.row_keys, &t.baseline_row_keys, t.data.len(), t.baseline.len());
         // 多选区块（超过一格）不铺整行浅蓝：区块自身实心蓝就已经标出范围，
         // 再叠行底色会把矩形边界糊掉
         let multi_sel = t.sel.is_some_and(|s| {
@@ -38154,7 +38374,7 @@ impl DaroApp {
                                             .child(if na {
                                                 "(N/A)".to_string()
                                             } else {
-                                                value
+                                                cell_display(&value)
                                             }),
                                     )
                             })
@@ -38873,7 +39093,7 @@ impl DaroApp {
                     .copied()
                     .unwrap_or_default()
             });
-        let is_mysql = matches!(conn.kind, mock::DbKind::MySql);
+        let is_mysql = matches!(conn.kind, mock::DbKind::MySql | mock::DbKind::MariaDb);
         let is_pg = matches!(conn.kind, mock::DbKind::PostgreSql);
         let dirty = design_dirty(ds);
         let invalid = design_validation(&ds.cols, &ds.indexes, &ds.fks, &ds.uniques, &ds.checks)
@@ -41385,7 +41605,7 @@ impl DaroApp {
             mock::DbKind::PostgreSql => {
                 "PostgreSQL：填类型生成 RETURNS <类型>；留空按 void（无返回值）处理。"
             }
-            mock::DbKind::MySql => {
+            mock::DbKind::MySql | mock::DbKind::MariaDb => {
                 "MySQL：填类型生成 CREATE FUNCTION … RETURNS <类型>；留空生成 CREATE PROCEDURE。"
             }
             mock::DbKind::SqlServer => {
@@ -43877,7 +44097,7 @@ impl DaroApp {
                                         s.text_color(to_hsla(0xffffff))
                                     })
                                     .when(!in_sel && !current, |s| s.text_color(fg))
-                                    .child(value),
+                                    .child(cell_display(&value)),
                             )
                             .when(in_sel && !current, |s| s.bg(sel_cell))
                             .when(current, |s| s.bg(cur_cell))
@@ -48495,8 +48715,10 @@ fn db_cli_command(conn: &mock::Connection) -> Option<String> {
             }
             Some(format!("sqlite3 \"{db}\""))
         }
-        MySql => {
-            let mut s = format!("mysql -h {host} -P {port}");
+        MySql | MariaDb => {
+            // MariaDB 自带的客户端叫 `mariadb`（10.5 起），MySQL 才是 `mysql`
+            let cli = if conn.kind == MariaDb { "mariadb" } else { "mysql" };
+            let mut s = format!("{cli} -h {host} -P {port}");
             if !conn.user.is_empty() {
                 s.push_str(&format!(" -u {}", conn.user));
             }
@@ -48542,6 +48764,42 @@ fn db_cli_command(conn: &mock::Connection) -> Option<String> {
                 s.push_str(&format!(" -a {}", conn.password));
             }
             Some(s)
+        }
+        // ClickHouse 连接里存的是 HTTP 口（8123），原生 clickhouse-client 走
+        // 9000，端口不能照搬——留给客户端自己的默认口，只带主机 / 用户 / 库
+        ClickHouse => {
+            let mut s = format!("clickhouse-client --host {host}");
+            if !conn.user.is_empty() {
+                s.push_str(&format!(" --user {}", conn.user));
+            }
+            if !db.is_empty() {
+                s.push_str(&format!(" --database {db}"));
+            }
+            s.push_str(" --password"); // 裸 --password 即交互式提示
+            Some(s)
+        }
+        // Snowflake 没有端口概念（恒 443），官方客户端 snowsql 只认账号标识符
+        Snowflake => {
+            let mut s = format!("snowsql -a {host}");
+            if !conn.user.is_empty() {
+                s.push_str(&format!(" -u {}", conn.user));
+            }
+            if !db.is_empty() {
+                s.push_str(&format!(" -d {db}"));
+            }
+            Some(s)
+        }
+        // 服务名存在「初始数据库」栏；`/@` 让 sqlplus 自己提示口令，不落命令行
+        Oracle => {
+            if conn.user.is_empty() {
+                return Some("sqlplus".to_string());
+            }
+            let conn_str = if db.is_empty() {
+                format!("//{host}:{port}")
+            } else {
+                format!("//{host}:{port}/{db}")
+            };
+            Some(format!("sqlplus {}/@{conn_str}", conn.user))
         }
         Access => None,
     }
@@ -50906,6 +51164,9 @@ mod designer_tests {
                 group: "开发环境".to_string(),
                 connected: false,
                 demo: true,
+                snowflake: None,
+                oracle: None,
+                save_password: true,
             }];
             a.groups = vec!["开发环境".to_string()];
             a.show_info = true;
@@ -50943,6 +51204,9 @@ mod designer_tests {
                     group: String::new(),
                     connected: true,
                     demo: true,
+                    snowflake: None,
+                    oracle: None,
+                    save_password: true,
                 },
                 mock::Connection {
                     name: "分类卡 PG".to_string(),
@@ -50955,6 +51219,9 @@ mod designer_tests {
                     group: String::new(),
                     connected: true,
                     demo: true,
+                    snowflake: None,
+                    oracle: None,
+                    save_password: true,
                 },
             ];
             a.groups.clear();
@@ -55424,6 +55691,84 @@ COMMIT;"),
         assert_eq!(grid_drop_slot(&[100., 60., 80.], 2, -130.), 0);
     }
 
+    /// 带换行的值不许撑破行高：显示层折成可见的 \n / \t，且结果里不能再有真换行。
+    #[test]
+    fn cell_display_collapses_line_breaks() {
+        assert_eq!(cell_display("普通值"), "普通值");
+        assert_eq!(cell_display("a\nb"), "a\\nb");
+        assert_eq!(cell_display("a\r\nb"), "a\\nb", "CRLF 只折一个");
+        assert_eq!(cell_display("a\tb"), "a\\tb");
+        assert!(
+            !cell_display("{\n    \"msgid\": 0\n}").contains('\n'),
+            "显示串里残留真换行就会撑破行"
+        );
+    }
+
+    /// 行身份重复时不许把多行全压到同一条基线：按出现顺序逐对，配不上就不上色。
+    #[test]
+    fn grid_align_base_pairs_duplicate_keys_in_order() {
+        let k = |s: &str| vec![s.to_string()];
+        // 一页里 4 行共用同一个排序键值（ClickHouse 日志表就是这样）
+        assert_eq!(
+            grid_align_base(&[k("a"), k("a"), k("a"), k("a")], &[k("a"), k("a"), k("a"), k("a")], 4, 4),
+            vec![Some(0), Some(1), Some(2), Some(3)],
+            "重复身份要逐对，不能全指向最后一行"
+        );
+        // 工作集跟基线一模一样时，逐对的结果就是自己不产生改动格
+        let rows = |keys: &[&str]| -> (Vec<db_types::RowKey>, Vec<db_types::RowKey>) {
+            (
+                keys.iter().map(|s| vec![s.to_string()]).collect(),
+                keys.iter().map(|s| vec![s.to_string()]).collect(),
+            )
+        };
+        let (dk, bk) = rows(&["a", "a", "b"]);
+        assert!(
+            grid_align_base(&dk, &bk, 3, 3)
+                .iter()
+                .enumerate()
+                .all(|(i, b)| *b == Some(i)),
+            "没动过的页每行都该对上自己"
+        );
+        assert_eq!(
+            grid_align_base(&[k("z")], &[k("a")], 1, 1),
+            vec![None],
+            "身份对不上就没有可比对象"
+        );
+        // 无行身份：同下标；行数变了：没有可比对象
+        assert_eq!(grid_align_base(&[vec![]], &[vec![]], 1, 1), vec![Some(0)]);
+        assert_eq!(grid_align_base(&[vec![]], &[], 1, 0), vec![None]);
+    }
+
+    /// 行身份重复（ClickHouse 排序键在一页里大量撞值）时，刚打开的表页一格都不该
+    /// 判成「待应用」；同时真改动一格仍要数得出来。
+    #[gpui_kit::test]
+    fn duplicate_row_keys_leave_the_grid_clean(cx: &mut TestAppContext) {
+        isolate_store("dupkeys");
+        let (handle, app) = open_app(cx);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.update(cx, |a, cx| {
+                a.open_object(Act::Obj(0, 0, NO_SCHEMA, 0, 0), cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        app.update(cx, |a, _| {
+            let t = &mut a.opened[0];
+            assert!(t.data.len() >= 4, "夹具至少要 4 行");
+            // 每两行共用同一个行身份，值原样照抄基线
+            let keys: Vec<db_types::RowKey> =
+                (0..t.data.len()).map(|i| vec![format!("k{}", i / 2)]).collect();
+            t.row_keys = keys.clone();
+            t.baseline_row_keys = keys;
+            assert_eq!(t.grid_pending(), (0, 0, 0), "重复行身份不能拿别人的行当基线");
+            let mut row = (*t.data[0]).clone();
+            row[0] = "改了".to_string();
+            t.data[0] = std::sync::Arc::new(row);
+            assert_eq!(t.grid_pending().0, 1, "真改动仍要标出来");
+        });
+    }
+
     /// Delete 只清选中格内容（含行首整行选中）；删记录走 Ctrl+Delete。
     /// 走真实键位绑定（同 main 的 wire_global_keys），不是直接调方法。
     #[gpui_kit::test]
@@ -59478,15 +59823,26 @@ COMMIT;"),
                 assert!(window.try_find(slug).is_some(), "扩展清单缺 {slug}");
             }
             assert!(window.try_find("ext-connect-mysql").is_some(), "内置驱动给新建连接");
-            assert!(window.try_find("ext-missing-oracle").is_some(), "未接入驱动保留状态按钮");
+            // 四个新引擎都算内置驱动，给的是同一个入口，不再留「未接入」占位
+            for slug in ["oracle", "mariadb", "snowflake", "clickhouse"] {
+                assert!(
+                    window.try_find(format!("ext-connect-{slug}")).is_some(),
+                    "{slug} 已接入，卡片要能直开新建连接"
+                );
+            }
+            assert!(
+                window.try_find("ext-missing-oracle").is_none(),
+                "接入之后不再摆未接入状态按钮"
+            );
 
-            // 状态筛选：未接入只剩三张未接入卡
+            // 状态筛选：驱动全部内置后「未接入」这一档就是空态，不许剩下卡
             window.click("ext-state-2", cx);
             window.render_frame(cx);
-            assert!(window.try_find("ext-card-oracle").is_some());
+            assert!(window.try_find("ext-card-oracle").is_none());
             assert!(window.try_find("ext-card-mysql").is_none(), "已内置卡被筛掉");
+            assert!(window.try_find("ext-empty").is_some(), "未接入清单该是空的");
 
-            // 分类筛选叠上去：未接入里没有键值型 → 空态
+            // 分类筛选叠上去同样是空态
             window.click("ext-cat-3", cx);
             window.render_frame(cx);
             assert!(window.try_find("ext-empty").is_some(), "没有键值型未接入项");
@@ -61344,7 +61700,7 @@ mod tree_menu_tests {
     #[test]
     fn demo_connection_serves_mock_data_even_with_a_real_driver() {
         let conn = &mock::connections()[0];
-        assert!(matches!(conn.kind, DbKind::MySql));
+        assert!(matches!(conn.kind, DbKind::MySql | DbKind::MariaDb));
         assert!(conn.demo, "种子 MySQL 是演示连接");
         assert!(backend::is_real(conn.kind), "MySQL 有真驱动");
         assert!(!backend::is_real_conn(conn), "但这条连接不连真库");
@@ -67000,10 +67356,16 @@ mod explain_tests {
         settle(cx, handle);
         assert_eq!(cx.windows().len(), base, "失败回执确认后收窗");
         // 免密场景：SQLite 开文件、SQL Server 空用户名 = Windows 集成认证，都不弹密码窗
+        // 路径放临时目录：SQLite 打开不存在的文件会就地建库，写死相对名会把
+        // 夹具库留在仓库里。
+        let scratch = std::env::temp_dir()
+            .join(format!("daro_rs_nosuch_{}.db", std::process::id()))
+            .to_string_lossy()
+            .to_string();
         for (kind, user) in [(DbKind::SQLite, ""), (DbKind::SqlServer, "")] {
             app.update(cx, |a, cx| {
                 a.conns = vec![mock::Connection::new(
-                    "免密直连", kind, "127.0.0.1", 0, "no-such-file.mdb", user, "", "", false,
+                    "免密直连", kind, "127.0.0.1", 0, &scratch, user, "", "", false,
                 )];
                 a.groups.clear();
                 a.toggle_connection(0, cx);
@@ -67023,6 +67385,9 @@ mod explain_tests {
             }
             settle(cx, handle);
         }
+        let _ = std::fs::remove_file(&scratch);
+        let _ = std::fs::remove_file(format!("{scratch}-wal"));
+        let _ = std::fs::remove_file(format!("{scratch}-shm"));
     }
 
     /// 视图设计器「预览」/「解释」：预览跑「定义」正文的 SELECT，底部出消息 /
@@ -67870,5 +68235,480 @@ mod key_order_tests {
         keys.push(meta("k1"));
         sort_key_rows(&mut keys, &mut sel);
         assert_eq!(keys[sel.unwrap()].key, b"k10".to_vec());
+    }
+}
+
+/// 真 ClickHouse（Docker 夹具 `daro-ch-test`，HTTP 127.0.0.1:18123）走一轮界面链路：
+/// 建连 → 库清单 → 双击库出表 / 视图 / 物化视图 → 双击表出网格首页。
+/// 夹具库每次重建，连接名用例独占。
+/// `cargo test --bin daro-rs clickhouse -- --ignored --nocapture`
+#[cfg(test)]
+mod clickhouse_ui_tests {
+    use super::*;
+    use crate::ui_test_support::{isolate_store, open_app, settle};
+    use gpui_kit::TestAppContext;
+    use gpui_kit::test::TestWindowExt;
+
+    // 显式引回标准 test 宏，理由见 designer_tests 同名说明
+    use core::prelude::v1::test;
+
+    const HOST: &str = "127.0.0.1";
+    const PORT: u16 = 18123;
+    const USER: &str = "default";
+    const PW: &str = "daro-test";
+    const DB: &str = "daro_it_ui";
+    const KEY: &str = "CH 界面验收";
+
+    #[gpui_kit::test]
+    #[ignore]
+    fn real_server_expands_tree_and_opens_grid(cx: &mut TestAppContext) {
+        isolate_store("ch-ui");
+        let params = clickhouse_driver::Params {
+            host: HOST.into(),
+            port: PORT,
+            user: USER.into(),
+            password: PW.into(),
+            dbname: DB.into(),
+        };
+        if clickhouse_driver::probe(&params).is_err() {
+            eprintln!("跳过：本机没有 ClickHouse 夹具容器（docker run -d --name daro-ch-test -p 18123:8123 -e CLICKHOUSE_PASSWORD={PW} clickhouse/clickhouse-server:24.8）");
+            return;
+        }
+        // 建库 / 删库都不能带 dbname：URL 上的 database 参数会先校验库存在
+        let seed = |stmt: &str| {
+            clickhouse_driver::execute_stmt(KEY, &params, "", stmt, 0)
+                .unwrap_or_else(|e| panic!("夹具失败：{e}\n{stmt}"));
+        };
+        seed(&format!("DROP DATABASE IF EXISTS `{DB}`"));
+        seed(&format!("CREATE DATABASE `{DB}`"));
+        let seed_in_db = |stmt: &str| {
+            clickhouse_driver::execute_stmt(KEY, &params, DB, stmt, 0)
+                .unwrap_or_else(|e| panic!("夹具失败：{e}\n{stmt}"));
+        };
+        seed_in_db(
+            "CREATE TABLE member (id UInt64, name LowCardinality(String), \
+             score Nullable(Float64)) ENGINE = MergeTree ORDER BY id",
+        );
+        seed_in_db("INSERT INTO member VALUES (1,'甲',9.5),(2,'乙',NULL),(3,'丙',7.25)");
+        seed_in_db("CREATE VIEW v_member AS SELECT id, name FROM member");
+        seed_in_db(
+            "CREATE MATERIALIZED VIEW mv_cnt ENGINE = MergeTree ORDER BY tuple() AS \
+             SELECT count() AS c FROM member",
+        );
+
+        let conn =
+            mock::Connection::new(KEY, DbKind::ClickHouse, HOST, PORT, DB, USER, PW, "", false);
+        let (handle, app) = open_app(cx);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.update(cx, |a, _| {
+                a.conns = vec![conn.clone()];
+                a.groups.clear();
+                a.sel = Act::Conn(0);
+            });
+        })
+        .unwrap();
+        app.update(cx, |a, cx| a.toggle_connection(0, cx));
+        settle(cx, handle);
+        app.update(cx, |a, _| assert!(a.conns[0].connected, "建连回执要把连接标成已连接"));
+
+        app.update(cx, |a, _| {
+            let _ = catalog::databases(&a.conns[0]);
+        });
+        settle(cx, handle);
+        let dix = app.update(cx, |a, _| {
+            let dbs = catalog::databases(&a.conns[0]);
+            assert!(dbs.contains(&DB), "库清单要有 {DB}：{dbs:?}");
+            dbs.iter().position(|d| *d == DB).expect("夹具库的下标")
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.double_click(rid(&format!("db/0/{dix}")), cx);
+        })
+        .unwrap();
+        settle(cx, handle);
+        app.update(cx, |a, _| {
+            let c = a.conns[0].clone();
+            for cat in 0..3 {
+                let _ = catalog::objects(&c, DB, "", cat);
+            }
+        });
+        settle(cx, handle);
+        let oix = app.update(cx, |a, _| {
+            let c = a.conns[0].clone();
+            let tables = catalog::objects(&c, DB, "", 0);
+            let views = catalog::objects(&c, DB, "", 1);
+            let matviews = catalog::objects(&c, DB, "", 2);
+            assert_eq!(tables, ["member"], "表分类只留 MergeTree 真表");
+            assert_eq!(views, ["v_member"], "普通视图单独一类：{views:?}");
+            assert_eq!(matviews, ["mv_cnt"], "物化视图单独一类：{matviews:?}");
+            tables.iter().position(|t| *t == "member").unwrap()
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.double_click(rid(&format!("cat/0/{dix}/{NO_SCHEMA}/0")), cx);
+        })
+        .unwrap();
+        settle(cx, handle);
+        // 树行的双击入口（见 main.rs 里 Act::Obj 分支）
+        app.update(cx, |a, cx| a.open_object(Act::Obj(0, dix, NO_SCHEMA, 0, oix), cx));
+        settle(cx, handle);
+        app.update(cx, |a, _| {
+            assert_eq!(a.opened.len(), 1, "双击表要开一个数据页签");
+            let t = &a.opened[0];
+            assert!(!t.query && !t.design, "开的必须是数据页签");
+            let names: Vec<&str> = t.cols.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(names, ["id", "name", "score"], "列形来自 system.columns");
+            assert_eq!(t.data.len(), 3, "首页要装满夹具的三行：{:?}", t.data);
+            // 默认页不带 ORDER BY，行序不保证，按 id 找行而不是按位置
+            let row = |id: &str| t.data.iter().find(|r| r[0] == id).cloned();
+            assert_eq!(row("1").map(|r| r[1].to_string()), Some("甲".into()), "id=1 那行要带 甲");
+            assert_eq!(
+                row("2").map(|r| r[2].to_string()),
+                Some("NULL".into()),
+                "真 NULL 显示成字面 NULL"
+            );
+        });
+
+        seed(&format!("DROP DATABASE IF EXISTS `{DB}`"));
+        clickhouse_driver::close(KEY);
+    }
+
+    /// 线上 logs 那种「排序键在一页里大量撞值」的表：网格一格都没改，却不该
+    /// 冒出任何「待应用」格（淡琥珀底色）。夹具独占库名与连接名。
+    /// `cargo test --bin daro-rs clickhouse -- --ignored --nocapture`
+    #[gpui_kit::test]
+    #[ignore]
+    fn real_server_duplicate_sorting_key_stays_clean(cx: &mut TestAppContext) {
+        const DB2: &str = "daro_it_dupkey";
+        const KEY2: &str = "CH 重复行身份";
+        isolate_store("ch-dupkey");
+        let params = clickhouse_driver::Params {
+            host: HOST.into(),
+            port: PORT,
+            user: USER.into(),
+            password: PW.into(),
+            dbname: DB2.into(),
+        };
+        if clickhouse_driver::probe(&params).is_err() {
+            eprintln!("跳过：本机没有 ClickHouse 夹具容器（见 daro-ch-test 建法）");
+            return;
+        }
+        let seed = |stmt: &str| {
+            clickhouse_driver::execute_stmt(KEY2, &params, "", stmt, 0)
+                .unwrap_or_else(|e| panic!("夹具失败：{e}\n{stmt}"));
+        };
+        let in_db = |stmt: &str| {
+            clickhouse_driver::execute_stmt(KEY2, &params, DB2, stmt, 0)
+                .unwrap_or_else(|e| panic!("夹具失败：{e}\n{stmt}"));
+        };
+        seed(&format!("DROP DATABASE IF EXISTS `{DB2}`"));
+        seed(&format!("CREATE DATABASE `{DB2}`"));
+        // 排序键只有 (ts, svc)：同一秒同一服务名的行共用一个身份
+        in_db(
+            "CREATE TABLE logs (ts DateTime, svc String, msg String) \
+             ENGINE = MergeTree ORDER BY (ts, svc)",
+        );
+        in_db(
+            "INSERT INTO logs VALUES \
+             ('2026-01-01 00:00:00','a','m1'),('2026-01-01 00:00:00','a','m2'),\
+             ('2026-01-01 00:00:00','a','m3'),('2026-01-01 00:00:00','b','m4')",
+        );
+
+        let conn =
+            mock::Connection::new(KEY2, DbKind::ClickHouse, HOST, PORT, DB2, USER, PW, "", false);
+        let (handle, app) = open_app(cx);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.update(cx, |a, _| {
+                a.conns = vec![conn.clone()];
+                a.groups.clear();
+                a.sel = Act::Conn(0);
+            });
+        })
+        .unwrap();
+        app.update(cx, |a, cx| a.toggle_connection(0, cx));
+        settle(cx, handle);
+        app.update(cx, |a, _| {
+            let _ = catalog::databases(&a.conns[0]);
+        });
+        settle(cx, handle);
+        let dix = app.update(cx, |a, _| {
+            catalog::databases(&a.conns[0])
+                .iter()
+                .position(|d| *d == DB2)
+                .expect("夹具库的下标")
+        });
+        app.update(cx, |a, _| {
+            let c = a.conns[0].clone();
+            let _ = catalog::objects(&c, DB2, "", 0);
+        });
+        settle(cx, handle);
+        app.update(cx, |a, cx| {
+            a.open_object(Act::Obj(0, dix, NO_SCHEMA, 0, 0), cx)
+        });
+        settle(cx, handle);
+
+        app.update(cx, |a, _| {
+            let t = &a.opened[0];
+            assert_eq!(t.data.len(), 4, "首页要装满夹具四行：{:?}", t.data);
+            let mut seen = std::collections::HashSet::new();
+            assert!(
+                t.row_keys.iter().any(|k| !seen.insert(k.clone())),
+                "夹具没造出重复行身份，用例就失去意义：{:?}",
+                t.row_keys
+            );
+            assert_eq!(
+                grid_align_base(&t.row_keys, &t.baseline_row_keys, t.data.len(), t.baseline.len()),
+                (0..t.data.len()).map(Some).collect::<Vec<_>>(),
+                "每行都该配回自己那条基线"
+            );
+            assert_eq!(t.grid_pending(), (0, 0, 0), "没改过就不许有淡琥珀格");
+        });
+
+        seed(&format!("DROP DATABASE IF EXISTS `{DB2}`"));
+        clickhouse_driver::close(KEY2);
+    }
+}
+
+/// MariaDB 表设计器保真度：JSON 别名与生成列必须读得出、回写得不丢。
+/// 夹具：docker run -d --name daro-maria-test -p 3307:3306
+/// -e MARIADB_ROOT_PASSWORD=daro123456 mariadb:11.4，
+/// 并设 DARO_MYSQL_HOST/PORT/USER/PASSWORD + DARO_MYSQL_MARIADB=1。
+#[cfg(test)]
+mod mariadb_design_tests {
+    use super::*;
+
+    // 显式引回标准 test 宏，理由见 designer_tests 同名说明
+    use core::prelude::v1::test;
+
+    const KEY: &str = "maria-design";
+    const DB: &str = "daro_it_maria";
+    const DB2: &str = "daro_it_maria2";
+
+    fn env_params(db: &str) -> mysql_driver::Params {
+        mysql_driver::Params {
+            host: std::env::var("DARO_MYSQL_HOST").unwrap_or_else(|_| "127.0.0.1".into()),
+            port: std::env::var("DARO_MYSQL_PORT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(3307),
+            user: std::env::var("DARO_MYSQL_USER").unwrap_or_else(|_| "root".into()),
+            password: std::env::var("DARO_MYSQL_PASSWORD").unwrap_or_else(|_| "daro123456".into()),
+            dbname: db.into(),
+            mariadb: true,
+        }
+    }
+
+    fn target(db: &str) -> backend::Target {
+        backend::Target::MySql {
+            conn: KEY.into(),
+            db: db.into(),
+            params: env_params(db),
+        }
+    }
+
+    #[test]
+    fn json_alias_check_only_matches_the_column_owning_it() {
+        assert!(is_json_alias_check("j", "json_valid(`j`)"));
+        assert!(is_json_alias_check("meta", "(json_valid(`meta`))"));
+        // 名字对不上是用户自己加的检查，必须原样保留
+        assert!(!is_json_alias_check("j", "json_valid(`payload`)"));
+        assert!(!is_json_alias_check("len", "char_length(`len`) > 10"));
+        assert!(is_bin_collation("utf8mb4_bin") && is_bin_collation("BINARY"));
+        assert!(!is_bin_collation("utf8mb4_general_ci"));
+    }
+
+    #[test]
+    fn generated_column_repeats_its_clause_and_json_drops_collate() {
+        let gen_col = DesignCol {
+            name: "gv".into(),
+            ty: "int".into(),
+            len: String::new(),
+            comment: "两倍".into(),
+            gen_expr: "`g` * 2".into(),
+            gen_kind: "VIRTUAL".into(),
+            ..Default::default()
+        };
+        // 原厂语法：生成子句在 COMMENT 之前，且生成列不带默认值
+        assert_eq!(
+            design_col_sql(true, &gen_col),
+            "`gv` int GENERATED ALWAYS AS (`g` * 2) VIRTUAL COMMENT '两倍'"
+        );
+        let plain = DesignCol {
+            name: "g".into(),
+            ty: "int".into(),
+            len: String::new(),
+            default: "0".into(),
+            ..Default::default()
+        };
+        assert_eq!(design_col_sql(true, &plain), "`g` int DEFAULT 0");
+        let j = DesignCol {
+            name: "j".into(),
+            ty: "json".into(),
+            collation: "utf8mb4_bin".into(),
+            ..Default::default()
+        };
+        assert_eq!(design_col_sql(true, &j), "`j` json");
+        // 显式二进制序的普通文本列要带上 COLLATE，否则重建后语义变了
+        let bin = DesignCol {
+            name: "code".into(),
+            ty: "varchar".into(),
+            len: "32".into(),
+            collation: "utf8mb4_bin".into(),
+            ..Default::default()
+        };
+        assert_eq!(design_col_sql(true, &bin), "`code` varchar(32) COLLATE `utf8mb4_bin`");
+        // 非 MySQL 方言不认这套子句（生成列 / 注释都留在 MySQL 分支里）
+        assert_eq!(design_col_sql(false, &gen_col), "\"gv\" int");
+    }
+
+        #[test]
+    #[ignore = "需要 DARO_MYSQL_MARIADB=1 的 MariaDB 夹具"]
+    fn real_server_keeps_json_and_generated_columns() {
+        if std::env::var("DARO_MYSQL_MARIADB").ok().as_deref() != Some("1") {
+            eprintln!("跳过：需要 DARO_MYSQL_MARIADB=1 的 MariaDB 夹具");
+            return;
+        }
+        let p = env_params("");
+        if mysql_driver::probe(&p).is_err() {
+            eprintln!("跳过：本机没有可达的 MariaDB 夹具（见模块注释）");
+            return;
+        }
+        mysql_driver::close(KEY);
+        mysql_driver::open(KEY, &p).expect("连 MariaDB 夹具失败");
+        let seed = |sql: &str| {
+            mysql_driver::execute_stmt(KEY, "", sql, 0)
+                .unwrap_or_else(|e| panic!("夹具失败：{e}\n{sql}"));
+        };
+        for db in [DB, DB2] {
+            seed(&format!("DROP DATABASE IF EXISTS `{db}`"));
+            seed(&format!("CREATE DATABASE `{db}`"));
+        }
+        seed(&format!(
+            "CREATE TABLE `{DB}`.t (
+                 id BIGINT NOT NULL PRIMARY KEY,
+                 j JSON,
+                 raw LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin,
+                 code VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin,
+                 g INT,
+                 gv INT AS (g * 2) VIRTUAL,
+                 gs VARCHAR(16) AS (CONCAT('v', g)) STORED,
+                 ck INT,
+                 CONSTRAINT ck_nonneg CHECK (ck >= 0)
+             ) ENGINE=InnoDB"
+        ));
+
+        let tg = target(DB);
+        let meta = read_mysql_design(&tg, DB, "t").expect("读表结构失败");
+        let col = |n: &str| meta.cols.iter().find(|c| c.name == n).cloned();
+
+        // JSON 别名还原成 json，且那条隐式检查不再作为独立约束出现
+        let j = col("j").expect("少读列 j");
+        assert_eq!(j.ty, "json", "MariaDB 的 json 要还原成 json：{:?}", j);
+        assert_eq!(j.collation, "utf8mb4_bin");
+        assert!(
+            !meta.checks.iter().any(|c| c.name == "j"),
+            "别名自带的 json_valid 检查要由类型承载：{:?}",
+            meta.checks
+        );
+        // 同为 longtext + 二进制序但没有 json_valid，就不是 JSON
+        let raw = col("raw").expect("少读列 raw");
+        assert_eq!(raw.ty, "longtext", "普通 longtext 不能被误判成 json");
+        // 用户显式加的检查要留着
+        assert!(
+            meta.checks.iter().any(|c| c.name == "ck_nonneg"),
+            "外部检查约束被误删：{:?}",
+            meta.checks
+        );
+        // 生成列要带表达式与物化方式
+        let gv = col("gv").expect("少读列 gv");
+        assert!(gv.gen_expr.contains("* 2"), "虚拟列表达式没读出来：{gv:?}");
+        assert_eq!(gv.gen_kind, "VIRTUAL");
+        let gs = col("gs").expect("少读列 gs");
+        assert_eq!(gs.gen_kind, "STORED");
+        assert_eq!(col("g").unwrap().gen_expr, "", "普通列不该有生成表达式");
+
+        // 回写：拿设计器生成的 CREATE 在另一个库重建，再读回来必须逐项相同
+        let sql = design_create_sql(
+            DbKind::MariaDb,
+            "t",
+            &meta.cols,
+            &meta.indexes,
+            &meta.fks,
+            &meta.uniques,
+            &meta.checks,
+            &meta.options,
+            &[],
+            &[],
+        );
+        assert!(
+            sql.contains("GENERATED ALWAYS AS (`g` * 2) VIRTUAL"),
+            "建表脚本丢了生成列：{sql}"
+        );
+        for stmt in crate::split_sql_statements(&sql) {
+            let stmt = stmt.trim();
+            if stmt.is_empty() {
+                continue;
+            }
+            mysql_driver::execute_stmt(KEY, DB2, stmt, 0)
+                .unwrap_or_else(|e| panic!("重建失败：{e}\n{stmt}"));
+        }
+        let back = read_mysql_design(&target(DB2), DB2, "t").expect("回读失败");
+        assert_eq!(back.cols, meta.cols, "重建后的列定义与原表不一致");
+        assert_eq!(back.checks, meta.checks, "重建后的检查约束与原表不一致");
+
+        for db in [DB, DB2] {
+            seed(&format!("DROP DATABASE IF EXISTS `{db}`"));
+        }
+        mysql_driver::close(KEY);
+    }
+}
+
+/// 「保存密码」勾选框的落盘语义：没勾就不许把口令写进 connections.json，
+/// 但内存里那份要留着，当前会话不能因此断掉。
+#[cfg(test)]
+mod save_password_tests {
+    use super::*;
+
+    // 显式引回标准 test 宏，理由见 designer_tests 同名说明
+    use core::prelude::v1::test;
+
+    #[test]
+    fn unchecked_keeps_the_credential_out_of_the_archive() {
+        let kept = Connection::new(
+            "记口令",
+            DbKind::Oracle,
+            "h",
+            1521,
+            "orcl",
+            "daro",
+            "pw-kept",
+            "",
+            false,
+        );
+        let mut asked = kept.clone();
+        asked.name = "每次问".into();
+        asked.password = "pw-asked".into();
+        asked.save_password = false;
+
+        let json = serde_json::to_string(&persistable_conns(&[kept, asked.clone()])).unwrap();
+        assert!(json.contains("pw-kept"), "勾选的要照旧落盘");
+        assert!(!json.contains("pw-asked"), "没勾选的不许落盘：{json}");
+        assert_eq!(asked.password, "pw-asked", "内存里那份不能被抹，会话还在用");
+    }
+
+    #[test]
+    fn legacy_archive_without_the_field_counts_as_saved() {
+        // 旧 connections.json 没有 save_password：按已保存读，不能让老连接
+        // 突然每次都要问密码
+        let legacy = r#"{"name":"旧","kind":"MySql","host":"h","port":3306,
+            "database":"","user":"u","password":"p","group":"","connected":false,
+            "demo":false,"snowflake":null,"oracle":null}"#;
+        let back: Connection = serde_json::from_str(legacy).unwrap();
+        assert!(back.save_password, "缺字段要按「已保存口令」读");
+        assert_eq!(back.password, "p");
     }
 }

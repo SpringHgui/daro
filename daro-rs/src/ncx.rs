@@ -72,11 +72,13 @@ impl NcxConnection {
     /// 归一到 daro 的 DbKind
     pub fn db_kind(&self) -> Option<DbKind> {
         match self.conn_type().to_uppercase().as_str() {
-            "MYSQL" | "MARIADB" => Some(DbKind::MySql),
+            "MYSQL" => Some(DbKind::MySql),
+            "MARIADB" => Some(DbKind::MariaDb),
             "POSTGRESQL" => Some(DbKind::PostgreSql),
             "SQLSERVER" => Some(DbKind::SqlServer),
             "MONGODB" => Some(DbKind::MongoDb),
             "REDIS" => Some(DbKind::Redis),
+            "CLICKHOUSE" => Some(DbKind::ClickHouse),
             _ => None,
         }
     }
@@ -688,21 +690,29 @@ fn build_entry(
 ) -> Vec<(String, String)> {
     let conn_type = match conn.kind {
         DbKind::MySql => "MYSQL",
+        DbKind::MariaDb => "MARIADB",
         DbKind::PostgreSql => "POSTGRESQL",
         DbKind::SqlServer => "SQLSERVER",
         DbKind::SQLite => "SQLITE",
         DbKind::Access => "ACCESS",
         DbKind::MongoDb => "MONGODB",
         DbKind::Redis => "REDIS",
+        DbKind::ClickHouse => "CLICKHOUSE",
+        DbKind::Oracle => "ORACLE",
+        DbKind::Snowflake => "SNOWFLAKE",
     };
     let folder = match conn.kind {
         DbKind::MySql => "MySQL",
+        DbKind::MariaDb => "MariaDB",
         DbKind::PostgreSql => "PostgreSQL",
         DbKind::SqlServer => "SQL Server",
         DbKind::SQLite => "SQLite",
         DbKind::Access => "Access",
         DbKind::MongoDb => "MongoDB",
         DbKind::Redis => "Redis",
+        DbKind::ClickHouse => "ClickHouse",
+        DbKind::Oracle => "Oracle",
+        DbKind::Snowflake => "Snowflake",
     };
 
     let is_file_based = false; // daro 当前不支持 SQLite 导出
@@ -722,6 +732,7 @@ fn build_entry(
             "MYSQL" => "3306".to_string(),
             "POSTGRESQL" => "5432".to_string(),
             "SQLSERVER" => "1433".to_string(),
+            "CLICKHOUSE" => "8123".to_string(),
             _ => String::new(),
         }
     };
@@ -840,6 +851,21 @@ fn build_entry(
                 ("UseAdvanced".into(), "false".into()),
                 ("UseEncryption".into(), "false".into()),
                 ("NativeClientDriver".into(), String::new()),
+                ("SSH".into(), "false".into()),
+                ("Remarks".into(), String::new()),
+            ]);
+        }
+        // ClickHouse：没有厂商侧的 ClickHouse 样例文件可对照，这里只写导入端
+        // 认得的那几个通用键（Host / Port / Database / UserName / Password）
+        "CLICKHOUSE" => {
+            attrs.extend([
+                ("Host".into(), host.into()),
+                ("Port".into(), port),
+                ("Database".into(), conn.database.clone()),
+                ("UserName".into(), conn.username.clone()),
+                ("Password".into(), password_cipher),
+                ("SavePassword".into(), save_password.into()),
+                ("SettingsSavePath".into(), settings_save_path),
                 ("SSH".into(), "false".into()),
                 ("Remarks".into(), String::new()),
             ]);

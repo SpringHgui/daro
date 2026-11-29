@@ -118,7 +118,7 @@ pub fn plan_names(existing: &[String], tables: &[String], max_len: usize) -> Vec
 /// 各方言表名长度上限（0 = SQLite 不设限）。
 pub fn name_limit(kind: DbKind) -> usize {
     match kind {
-        DbKind::MySql => 64,
+        DbKind::MySql | DbKind::MariaDb => 64,
         DbKind::PostgreSql => 63,
         DbKind::SqlServer => 128,
         _ => 0,
@@ -1046,7 +1046,10 @@ impl TargetNames for Target {
             | Target::Pg { conn, .. }
             | Target::MySql { conn, .. }
             | Target::SqlServer { conn, .. }
-            | Target::Mongo { conn, .. } => conn,
+            | Target::Mongo { conn, .. }
+            | Target::ClickHouse { conn, .. }
+            | Target::Snowflake { conn, .. }
+            | Target::Oracle { conn, .. } => conn,
         }
     }
 }

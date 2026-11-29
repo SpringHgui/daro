@@ -25,7 +25,10 @@ use crate::backend;
 use crate::catalog;
 use crate::mcp::{self, policy, store};
 use crate::mock::{Connection, DbKind};
-use crate::{mysql_driver, pg_driver, sqlite_driver, sqlserver_driver};
+use crate::{
+    clickhouse_driver, mysql_driver, oracle_driver, pg_driver, snowflake_driver, sqlite_driver,
+    sqlserver_driver,
+};
 
 /// 一次工具调用期间的 active 计数，心跳里给界面看「agent 正在问库」。
 struct Active(Arc<AtomicUsize>);
@@ -237,7 +240,7 @@ impl DaroMcp {
                     "group": c.group,
                     "database": c.database,
                     "supported": sql_kind(c.kind) && !c.demo,
-                    "passwordMissing": needs_password(c.kind) && c.password.is_empty(),
+                    "passwordMissing": needs_credential(c),
                     "demo": c.demo,
                 })
             })
@@ -276,11 +279,26 @@ impl DaroMcp {
                 pg_driver::ensure(&key, &p)?;
                 pg_driver::try_list_databases(&key)
             }
-            DbKind::MySql => mysql_driver::try_list_databases(&backend::mysql_params(&conn)),
+            DbKind::MySql | DbKind::MariaDb => {
+                mysql_driver::try_list_databases(&backend::mysql_params(&conn))
+            }
             DbKind::SqlServer => {
                 let p = backend::sqlserver_params(&conn, "");
                 sqlserver_driver::try_list_databases(&conn.name, &p)
             }
+            DbKind::ClickHouse => {
+                clickhouse_driver::try_list_databases(&backend::clickhouse_params(&conn, ""))
+            }
+            DbKind::Snowflake => {
+                snowflake_driver::try_list_databases(&backend::snowflake_params(&conn, ""))
+            }
+            // Oracle 没有真正的库层：这一层给出的是登录服务能看到的可访问模式所
+            // 在的服务名，与树里的库节点同源
+            DbKind::Oracle => oracle_driver::dict(
+                &conn.name,
+                &backend::oracle_params(&conn),
+                |c| oracle_driver::try_list_databases(c),
+            ),
             other => Err(format!("{} 不支持 SQL 工具", other.label())),
         })
         .await;
@@ -326,6 +344,15 @@ impl DaroMcp {
                 let p = backend::sqlserver_params(&conn, &database);
                 sqlserver_driver::try_list_schemas(&conn.name, &p)
             }
+            DbKind::Snowflake => snowflake_driver::try_list_schemas(
+                &backend::snowflake_params(&conn, &database),
+                &database,
+            ),
+            DbKind::Oracle => oracle_driver::dict(
+                &conn.name,
+                &backend::oracle_params(&conn),
+                |c| oracle_driver::try_list_schemas(c),
+            ),
             // MySQL 库即模式；SQLite 没有模式层
             _ => Ok(Vec::new()),
         })
@@ -396,7 +423,7 @@ impl DaroMcp {
                     pg_driver::try_list_tables(&key, schema)
                 }
             }
-            DbKind::MySql => {
+            DbKind::MySql | DbKind::MariaDb => {
                 let p = backend::mysql_params(&conn);
                 if view {
                     mysql_driver::try_list_views(&p, &database)
@@ -416,6 +443,43 @@ impl DaroMcp {
                 } else {
                     sqlserver_driver::try_list_tables(&conn.name, &p, schema)
                 }
+            }
+            DbKind::ClickHouse => {
+                let p = backend::clickhouse_params(&conn, &database);
+                if view {
+                    clickhouse_driver::try_list_views(&p, &database)
+                } else {
+                    clickhouse_driver::try_list_tables(&p, &database)
+                }
+            }
+            DbKind::Snowflake => {
+                let p = backend::snowflake_params(&conn, &database);
+                let schema = if schema.trim().is_empty() {
+                    snowflake_driver::DEFAULT_SCHEMA
+                } else {
+                    schema.trim()
+                };
+                if view {
+                    snowflake_driver::try_list_views(&p, &database, schema)
+                } else {
+                    snowflake_driver::try_list_tables(&p, &database, schema)
+                }
+            }
+            DbKind::Oracle => {
+                // 没给模式时兜到登录用户，与树里 Oracle 的模式节点同一口径
+                let owner = if schema.trim().is_empty() {
+                    conn.user.trim().to_ascii_uppercase()
+                } else {
+                    schema.trim().to_string()
+                };
+                let p = backend::oracle_params(&conn);
+                oracle_driver::dict(&conn.name, &p, move |c| {
+                    if view {
+                        oracle_driver::try_list_views(c, &owner)
+                    } else {
+                        oracle_driver::try_list_tables(c, &owner)
+                    }
+                })
             }
             other => Err(format!("{} 不支持 SQL 工具", other.label())),
         })
@@ -475,7 +539,7 @@ impl DaroMcp {
                 };
                 pg_driver::try_table_columns(&key, schema, &table)
             }
-            DbKind::MySql => {
+            DbKind::MySql | DbKind::MariaDb => {
                 mysql_driver::try_table_columns(&backend::mysql_params(&conn), &database, &table)
             }
             DbKind::SqlServer => {
@@ -486,6 +550,32 @@ impl DaroMcp {
                     schema.trim()
                 };
                 sqlserver_driver::try_table_columns(&conn.name, &p, schema, &table)
+            }
+            DbKind::ClickHouse => clickhouse_driver::try_table_columns(
+                &backend::clickhouse_params(&conn, &database),
+                &database,
+                &table,
+            ),
+            DbKind::Snowflake => snowflake_driver::try_table_columns(
+                &backend::snowflake_params(&conn, &database),
+                &database,
+                if schema.trim().is_empty() {
+                    snowflake_driver::DEFAULT_SCHEMA
+                } else {
+                    schema.trim()
+                },
+                &table,
+            ),
+            DbKind::Oracle => {
+                let owner = if schema.trim().is_empty() {
+                    conn.user.trim().to_ascii_uppercase()
+                } else {
+                    schema.trim().to_string()
+                };
+                let p = backend::oracle_params(&conn);
+                oracle_driver::dict(&conn.name, &p, move |c| {
+                    oracle_driver::try_table_columns(c, &owner, &table)
+                })
             }
             other => Err(format!("{} 不支持 SQL 工具", other.label())),
         })
@@ -687,12 +777,27 @@ fn denied_sql(mode: policy::Mode, class: policy::SqlClass, sql: &str) -> ToolErr
 fn sql_kind(kind: DbKind) -> bool {
     matches!(
         kind,
-        DbKind::SQLite | DbKind::PostgreSql | DbKind::MySql | DbKind::SqlServer
+        DbKind::SQLite
+            | DbKind::PostgreSql
+            | DbKind::MySql
+            | DbKind::MariaDb
+            | DbKind::SqlServer
+            | DbKind::ClickHouse
+            | DbKind::Snowflake
+            | DbKind::Oracle
     )
 }
 
-fn needs_password(kind: DbKind) -> bool {
-    kind != DbKind::SQLite
+/// 这条连接是不是「缺凭据」。Snowflake 的密钥对认证不填料口令，私钥路径存在
+/// `snowflake` 小节里，只有那条路径也空了才算缺；令牌认证沿用口令字段。
+fn needs_credential(conn: &Connection) -> bool {
+    match (&conn.kind, conn.snowflake.as_ref()) {
+        (DbKind::SQLite, _) => false,
+        (DbKind::Snowflake, Some(opts)) if opts.auth == crate::mock::SfAuth::KeyPair => {
+            opts.key_path.trim().is_empty()
+        }
+        _ => conn.password.is_empty(),
+    }
 }
 
 fn require_database(raw: &str) -> Result<String, ToolError> {
@@ -738,7 +843,7 @@ fn resolve(cfg: &mcp::Config, name: &str) -> Result<Connection, ToolError> {
     if !sql_kind(conn.kind) {
         return Err(ToolError::unreachable_kind(conn.kind));
     }
-    if needs_password(conn.kind) && conn.password.is_empty() {
+    if needs_credential(&conn) {
         return Err(ToolError::new(
             "PASSWORD_REQUIRED",
             format!("连接 {:?} 没有保存密码", conn.name),
