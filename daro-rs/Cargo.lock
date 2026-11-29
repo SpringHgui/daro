@@ -1556,7 +1556,7 @@ dependencies = [
 
 [[package]]
 name = "daro-rs"
-version = "1.0.19"
+version = "1.0.20"
 dependencies = [
  "aes",
  "anyhow",
