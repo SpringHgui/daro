@@ -2459,7 +2459,10 @@ wFgfmCpsprday+8RoX1m74I=
     #[ignore = "需要真 Snowflake 账号（DARO_SF_*）"]
     fn snowflake_live_probe_and_catalog() {
         let Some(p) = live_params() else {
-            panic!("没配 DARO_SF_ACCOUNT / DARO_SF_USER / DARO_SF_KEY|DARO_SF_TOKEN");
+            // 与其余档的夹具用例同口径：没配账号就明说并跳过，别让一次
+            // `--ignored` 回归因为缺凭据变红（客户端写拒已由单测覆盖）。
+            eprintln!("跳过：没配 DARO_SF_ACCOUNT / DARO_SF_USER / DARO_SF_KEY|DARO_SF_TOKEN");
+            return;
         };
         probe(&p).expect("探活（SHOW WAREHOUSES）应成功");
         let dbs = try_list_databases(&p).expect("库清单");
@@ -2483,7 +2486,8 @@ wFgfmCpsprday+8RoX1m74I=
     #[ignore = "需要真 Snowflake 账号（DARO_SF_*）"]
     fn snowflake_live_write_is_denied() {
         let Some(p) = live_params() else {
-            panic!("没配 DARO_SF_ACCOUNT / DARO_SF_USER / DARO_SF_KEY|DARO_SF_TOKEN");
+            eprintln!("跳过：没配 DARO_SF_ACCOUNT / DARO_SF_USER / DARO_SF_KEY|DARO_SF_TOKEN");
+            return;
         };
         let e = execute_stmt(&p.account, &p, &p.database, "CREATE TABLE daro_probe_t (a int)", 10)
             .unwrap_err();
