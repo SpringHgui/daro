@@ -35,7 +35,9 @@ mongodb = { version = "3.10", features = ["sync"] }
 # 都不需要用户另外装 OpenSSL。
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-ureq = { version = "3", features = ["socks-proxy"] }
+# platform-verifier：HTTPS 档（ClickHouse / Snowflake）改用系统信任库，
+# 企业内网 TLS 拦截证书的根证书装在系统里就能认；不再只吃 Mozilla 内置根。
+ureq = { version = "3", features = ["socks-proxy", "platform-verifier"] }
 async-channel = "2"
 # SQL 文件按 UTF-8 读不出来时回退 GB18030（中文 Windows 的 ANSI 存盘）
 encoding_rs = "0.8"
@@ -45,6 +47,8 @@ rmcp = { version = "3.8", features = ["transport-streamable-http-server"] }
 axum = "0.8"
 tokio-util = { version = "0.7", features = ["compat"] }
 getrandom = "0.3"
+ring = "0.17"
+oracle-rs = "0.1.7"
 
 [target.'cfg(windows)'.dependencies]
 # sql-browser-tokio：`主机\实例` 要先问 SQL Browser（UDP 1434）拿真实端口
