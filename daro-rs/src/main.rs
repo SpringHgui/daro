@@ -6617,12 +6617,21 @@ pub(crate) fn split_sql_statements(script: &str) -> Vec<String> {
     let mut quote_close: Option<char> = None;
     // 美元引号未闭合时的完整定界符（含首尾 $）
     let mut dollar_tag: Option<String> = None;
-    // `CREATE TRIGGER … BEGIN … END`：触发器体里的分号不拆语句。
-    // `saw_trigger` 在本条语句出现过 TRIGGER 关键字后置位，遇到 BEGIN
-    // 进入体；体内 CASE … END 与 BEGIN 都要配平 END，免得 CASE 的 END
-    // 提前把体收掉。
-    let mut saw_trigger = false;
-    let mut trigger_depth = 0usize;
+    // PL/SQL 体：`CREATE TRIGGER / PROCEDURE / FUNCTION / PACKAGE / TYPE …` 与
+    // 语句开头的 `BEGIN` / `DECLARE`，体里的分号属于块内部，不拆语句。四个计数
+    // 接力描述块的位置：
+    //   create_like  本条语句以 CREATE / ALTER 开头（只有对象 DDL 才带体）
+    //   in_body      本条语句进到体里了（见上面的关键字）
+    //   pending      已开「等 END 的段」但还没写 `BEGIN`：`IS` / `AS` 之后的声明段、
+    //                `DECLARE` 段、包规格里的一条条子程序声明
+    //   open         真正打开的块数（`BEGIN`、`IF … END IF`、`LOOP … END LOOP`）
+    //   case_depth   体内 `CASE … END`，它的 END 不能算收外层块
+    // 体写成字符串字面量（PG 的 `AS $$ … $$` / `AS '…'`）时不算体：那里的分号由
+    // 引号规则管，本条语句照常拆。
+    let mut create_like = false;
+    let mut in_body = false;
+    let mut pending = 0usize;
+    let mut open = 0usize;
     let mut case_depth = 0usize;
     let mut i = 0usize;
     while i < script.len() {
@@ -6669,7 +6678,7 @@ pub(crate) fn split_sql_statements(script: &str) -> Vec<String> {
             continue;
         }
         if script[i..].starts_with(';') {
-            if trigger_depth > 0 {
+            if in_body && (open > 0 || pending > 0) {
                 buf.push(';');
                 i += 1;
                 continue;
@@ -6679,8 +6688,11 @@ pub(crate) fn split_sql_statements(script: &str) -> Vec<String> {
                 out.push(s.to_string());
             }
             buf.clear();
-            saw_trigger = false;
+            in_body = false;
+            pending = 0;
+            open = 0;
             case_depth = 0;
+            create_like = false;
             i += 1;
             continue;
         }
@@ -6725,27 +6737,75 @@ pub(crate) fn split_sql_statements(script: &str) -> Vec<String> {
                 }
             }
             let word = &script[start..i];
+            let at_start = buf.trim().is_empty();
             buf.push_str(word);
-            if trigger_depth == 0 {
-                if saw_trigger && word.eq_ignore_ascii_case("begin") {
-                    trigger_depth = 1;
-                    case_depth = 0;
-                } else if word.eq_ignore_ascii_case("trigger") {
-                    saw_trigger = true;
-                }
-            } else if word.eq_ignore_ascii_case("case") {
-                case_depth += 1;
-            } else if word.eq_ignore_ascii_case("end") {
-                if case_depth > 0 {
-                    case_depth -= 1;
-                } else {
-                    trigger_depth -= 1;
-                    if trigger_depth == 0 {
-                        saw_trigger = false;
+            let upper = word.to_ascii_uppercase();
+            if upper == "END" {
+                // `END IF` / `END LOOP` / `END CASE` 关的是内层结构，收不到外层块
+                match plsql_end_modifier(&script[i..]) {
+                    Some((tail, n)) => {
+                        buf.push_str(&script[i..i + n]);
+                        i += n;
+                        if tail == "CASE" {
+                            case_depth = case_depth.saturating_sub(1);
+                        } else {
+                            open = open.saturating_sub(1);
+                        }
+                    }
+                    None => {
+                        if case_depth > 0 {
+                            case_depth -= 1;
+                        } else if open > 0 {
+                            open -= 1;
+                        } else if pending > 0 {
+                            // 没有 BEGIN 的体：包规格里的子程序声明、`CREATE TYPE … AS … END`
+                            pending -= 1;
+                        }
                     }
                 }
-            } else if word.eq_ignore_ascii_case("begin") {
-                trigger_depth += 1;
+            } else if !in_body {
+                if at_start
+                    && (upper == "BEGIN" || upper == "DECLARE")
+                    // `BEGIN TRANSACTION` / `BEGIN;` 是开事务，不是匿名块
+                    && !(upper == "BEGIN" && begin_opens_txn(&script[i..]))
+                {
+                    // 匿名块 / DECLARE 块：BEGIN 直接算打开一块，DECLARE 先进声明段等 BEGIN
+                    in_body = true;
+                    if upper == "BEGIN" {
+                        open = 1;
+                    } else {
+                        pending = 1;
+                    }
+                } else if create_like && PLSQL_BODY_WORDS.contains(&upper.as_str()) {
+                    // 体的开口由后面的 IS / AS（MySQL 触发器直接是 BEGIN）决定
+                    in_body = true;
+                } else if upper == "REPLACE" || (at_start && (upper == "CREATE" || upper == "ALTER"))
+                {
+                    create_like = true;
+                }
+            } else if upper == "BEGIN" {
+                pending = pending.saturating_sub(1);
+                open += 1;
+            } else if upper == "CASE" {
+                case_depth += 1;
+            } else if upper == "IF" || upper == "LOOP" {
+                open += 1;
+            } else if upper == "DECLARE" {
+                pending += 1;
+            } else if upper == "IS" || upper == "AS" {
+                // 体写成字符串 / 美元引号（PG 的 `AS $$ … $$`、`AS 'select 1'`），
+                // 或 `AS OBJECT` 那类类型形状——都不算 PL/SQL 体，照常用引号规则拆。
+                // 已经在块 / CASE 里时不开口：那里的 `IS` 是 `a IS NULL`、`AS` 是列
+                // 别名，算成体入口会让块永远收不上口，整段脚本糊成一条语句。
+                let rest = script[i..].trim_start();
+                if open > 0 || case_depth > 0 {
+                } else if plsql_body_is_quoted(rest) || plsql_body_is_shape(rest) {
+                    in_body = false;
+                    pending = 0;
+                    open = 0;
+                } else {
+                    pending += 1;
+                }
             }
             continue;
         }
@@ -6795,6 +6855,58 @@ fn dollar_quote_tag(s: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// `END` 后面紧跟的块修饰词（`END IF` / `END LOOP` / `END CASE`）。返回
+/// （修饰词、连同中间空白一起吃掉的字节数）——这种 END 关的是内层结构，
+/// 不能把它当成外层块的收尾。
+fn plsql_end_modifier(rest: &str) -> Option<(&'static str, usize)> {
+    let trimmed = rest.trim_start();
+    let gap = rest.len() - trimmed.len();
+    let bytes = trimmed.as_bytes();
+    for word in ["CASE", "LOOP", "IF"] {
+        let n = word.len();
+        if bytes.len() > n
+            && bytes[..n].eq_ignore_ascii_case(word.as_bytes())
+            && !bytes[n].is_ascii_alphanumeric()
+        {
+            return Some((word, gap + n));
+        }
+    }
+    None
+}
+
+/// 这个 `BEGIN` 是不是开事务，而不是匿名块的起点：转储与结构同步脚本都以
+/// `BEGIN;` 起事务，认成块起点会把后面整段脚本吞成一条语句。
+fn begin_opens_txn(rest: &str) -> bool {
+    // `BEGIN` 与下一个词之间必有空白，不先跳过就永远读成空串
+    let rest = rest.trim_start();
+    if rest.starts_with(';') {
+        return true;
+    }
+    let ident: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    matches!(
+        ident.to_ascii_uppercase().as_str(),
+        "TRANSACTION" | "WORK" | "DEFERRED" | "IMMEDIATE" | "EXCLUSIVE"
+    )
+}
+
+/// `IS` / `AS` 之后直接跟引号或美元定界 = 体是字符串字面量（PG 函数体），
+/// 里面的分号归引号规则管。
+fn plsql_body_is_quoted(rest: &str) -> bool {
+    rest.starts_with(['\'', '"', '`', '$'])
+}
+
+/// `IS` / `AS` 之后跟的是类型形状（`CREATE TYPE … AS OBJECT (…)`）而不是 PL/SQL 体。
+fn plsql_body_is_shape(rest: &str) -> bool {
+    let ident: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    PLSQL_SHAPE_WORDS.contains(&ident.to_ascii_uppercase().as_str())
 }
 
 /// mock 档判断语句是否会「出结果网格」：SELECT / WITH / SHOW 开头。
@@ -53021,6 +53133,22 @@ mod designer_tests {
         assert_eq!(dollar_quote_tag("$fn$"), Some("$fn$".into()));
         assert_eq!(dollar_quote_tag("$fn"), None);
 
+        // 事务开头不是块起点：`BEGIN;` / `BEGIN TRANSACTION;` 之后的分号照旧拆句，
+        // 否则整段转储会糊成一条语句，只有第一条能执行。
+        assert_eq!(
+            split_sql_statements("BEGIN TRANSACTION; CREATE TABLE t (a INT); COMMIT;"),
+            vec![
+                "BEGIN TRANSACTION".to_string(),
+                "CREATE TABLE t (a INT)".to_string(),
+                "COMMIT".to_string()
+            ]
+        );
+        assert_eq!(
+            split_sql_statements("BEGIN;
+DROP TABLE t;
+COMMIT;"),
+            vec!["BEGIN".to_string(), "DROP TABLE t".to_string(), "COMMIT".to_string()]
+        );
         // 触发器体：BEGIN … END 之间的分号属于同一条语句
         let trig = "CREATE TRIGGER t AFTER INSERT ON m BEGIN UPDATE m SET a = 1 WHERE a > 0; END; SELECT 2";
         let parts = split_sql_statements(trig);
@@ -53033,6 +53161,39 @@ mod designer_tests {
         let parts = split_sql_statements(cases);
         assert_eq!(parts.len(), 2, "{parts:?}");
         assert!(parts[0].ends_with("END"), "{:?}", parts[0]);
+
+        // Oracle 风格的过程体：声明段、体内、IF / LOOP 的分号全都不拆句
+        let proc = "CREATE OR REPLACE PROCEDURE daro.p1 (p IN OUT NUMBER) IS x NUMBER; \
+                    BEGIN x := p + 1; FOR i IN 1..3 LOOP x := x + i; END LOOP; \
+                    IF x > 9 THEN x := 0; END IF; p := x; END; SELECT 2";
+        let parts = split_sql_statements(proc);
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert!(parts[0].ends_with("END"), "{:?}", parts[0]);
+        assert_eq!(parts[1], "SELECT 2");
+        // 匿名块没有对象关键字，靠语句开头的 BEGIN / DECLARE 认
+        assert_eq!(
+            split_sql_statements("DECLARE x NUMBER; BEGIN x := 1; END; SELECT 2"),
+            vec!["DECLARE x NUMBER; BEGIN x := 1; END", "SELECT 2"]
+        );
+        assert_eq!(
+            split_sql_statements("BEGIN BEGIN NULL; END; END; SELECT 2"),
+            vec!["BEGIN BEGIN NULL; END; END", "SELECT 2"]
+        );
+        // 包规格里没有 BEGIN，END 之前每条子程序声明的分号都得留下
+        let pkg = "CREATE PACKAGE daro.pkg AS PROCEDURE a; FUNCTION b RETURN NUMBER; END; SELECT 1";
+        let parts = split_sql_statements(pkg);
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert!(parts[0].contains("PROCEDURE a;"), "{:?}", parts[0]);
+        // `AS OBJECT` 是类型形状不是体，照常拆
+        assert_eq!(
+            split_sql_statements("CREATE TYPE t_obj AS OBJECT (a NUMBER); SELECT 2"),
+            vec!["CREATE TYPE t_obj AS OBJECT (a NUMBER)", "SELECT 2"]
+        );
+        // DROP PROCEDURE 没有体，不能被块状态拖住
+        assert_eq!(
+            split_sql_statements("DROP PROCEDURE IF EXISTS daro.p1; SELECT 2"),
+            vec!["DROP PROCEDURE IF EXISTS daro.p1", "SELECT 2"]
+        );
 
         // 结构变更判定：只有 DDL / ATTACH 等才需要重查目录
         assert!(stmt_may_change_schema("create table t (a int)"));
