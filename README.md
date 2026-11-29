@@ -46,7 +46,7 @@
 ## 为什么选择 daro
 
 - **原生轻量，不为 GUI 付额外代价。** Rust + gpui 原生实现，没有 Electron 的运行时与内存开销；绿色版解压即用，不写注册表、不留垃圾。
-- **一个工具管所有数据库。** SQLite / MySQL / PostgreSQL / SQL Server / Redis / MongoDB / Access 统一在一个界面里管理，不用为每种引擎装一套客户端。
+- **一个工具管所有数据库。** SQLite / MySQL / MariaDB / PostgreSQL / SQL Server / Oracle / ClickHouse / Snowflake / Redis / MongoDB / Access 统一在一个界面里管理，不用为每种引擎装一套客户端。
 - **真正跨平台。** Windows / macOS / Linux 同一套代码、同一套交互，换电脑不断档。
 - **兼容 Navicat 和 another redis desktop manager 连接。** 支持导入 / 导出 `.ncx` 连接文件（含分组与私有属性、密码解密），老连接一键带走。
 - **本地优先，数据不出本机。** 连接配置、主题、已保存查询全部存在本地，不上云、不追踪。
@@ -61,6 +61,9 @@
 | SQLite | Windows / macOS / Linux | ✅ |
 | PostgreSQL | Windows / macOS / Linux | ✅ |
 | MySQL / MariaDB | Windows / macOS / Linux | ✅ |
+| Oracle | Windows / macOS / Linux | ✅ 纯 Rust TNS，免装客户端；表设计与执行计划暂未接入 |
+| ClickHouse | Windows / macOS / Linux | ✅ 只读（引擎无事务，不开网格写回） |
+| Snowflake | Windows / macOS / Linux | ✅ 只读交付（密钥对 JWT / OAuth / PAT 认证） |
 | SQL Server | Windows / macOS / Linux | ✅ |
 | Redis | Windows / macOS / Linux | ✅ |
 | MongoDB | Windows / macOS / Linux | ✅ |
