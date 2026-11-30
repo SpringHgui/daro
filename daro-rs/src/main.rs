@@ -34764,10 +34764,10 @@ impl DaroApp {
                     // 进拖动（不能再补发 WM_NCLBUTTONDOWN：它会进元素树并被
                     // 计入 gpui 的双击计数，双击就变成两次 toggle，issue #28）。
                     .on_mouse_down(MouseButton::Left, |event, window, cx| {
-                        // issue #28：双击标题栏空白 = 最大化 / 还原切换。
-                        // gpui 把 WM_NCLBUTTONDBLCLK 也当事件派发进元素树，这里
-                        // 拦下并自己切换，否则系统的默认处理只会走到 zoom 的
-                        // 「最大化」一侧。
+                        // issue #28：双击标题栏空白 = 最大化 / 还原切换。这里是全平台
+                        // 唯一入口，同一条带上的其它监听不能再切一次。Windows 上 gpui
+                        // 把 WM_NCLBUTTONDBLCLK 也当事件派发进元素树，我们拦下并自己
+                        // 切换，否则系统的默认处理只会走到 zoom 的「最大化」一侧。
                         if event.click_count >= 2 {
                             window_drag::toggle_zoom(window);
                             cx.stop_propagation();
@@ -34787,14 +34787,12 @@ impl DaroApp {
                         |s| {
                             s.on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, event: &MouseDownEvent, window, _| {
-                                    // 双击 = 最大化 / 还原（issue #28），不再进拖动
-                                    if event.click_count >= 2 {
-                                        this.title_drag = false;
-                                        window_drag::toggle_zoom(window);
-                                    } else {
-                                        this.title_drag = true;
-                                    }
+                                cx.listener(|this, event: &MouseDownEvent, _, _| {
+                                    // 缩放只走上面那条统一入口：同一个元素上的鼠标
+                                    // 监听会全部执行（bubble 阶段后注册的先进），这里
+                                    // 再切一次就是「双击全屏后立刻回弹」(#28 macOS)。
+                                    // 双击只把拖动标记关掉，别把缩放吞进拖动循环。
+                                    this.title_drag = event.click_count < 2;
                                 }),
                             )
                             .on_mouse_up(
