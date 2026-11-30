@@ -8574,6 +8574,12 @@ struct KvState {
     db: u8,
     /// 键名匹配（SCAN MATCH），空串 = 全部
     pattern: Entity<InputState>,
+    /// hash 字段名过滤（HSCAN MATCH）的输入框；回车才生效
+    field_filter: Entity<InputState>,
+    /// 已生效的字段过滤词；空串 = 不过滤，走 read_value 的原路径
+    field_needle: String,
+    /// 过滤态的 HSCAN 游标；None = 已扫完，非 None 时「载入更多」接着走
+    field_cursor: Option<u64>,
     /// 设置 TTL 的秒数；空 = PERSIST
     ttl: Entity<InputState>,
     /// 字符串值的编辑框；容器类型不渲染它。用代码编辑器而非
@@ -14753,7 +14759,10 @@ impl DaroApp {
             return;
         }
         let pattern = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("键名匹配，如 user:*（空 = 全部）")
+            InputState::new(window, cx).placeholder("键名模糊匹配，如 site（支持 * ? 通配）")
+        });
+        let field_filter = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("字段名模糊匹配（回车生效）")
         });
         let ttl = cx.new(|cx| InputState::new(window, cx).placeholder("秒，空 = 持久"));
         let value_text = cx.new(|cx| {
@@ -14793,6 +14802,7 @@ impl DaroApp {
             }
         })
         .detach();
+        let field_box = field_filter.clone();
         self.opened.push(OpenTab {
             conn_name: conn.name.clone(),
             db: db_name,
@@ -14814,6 +14824,9 @@ impl DaroApp {
             kstate: Some(KvState {
                 db,
                 pattern,
+                field_filter,
+                field_needle: String::new(),
+                field_cursor: None,
                 ttl,
                 value_text,
                 format: None,
@@ -14857,6 +14870,13 @@ impl DaroApp {
             tx: TxSlot(None),
         });
         let ix = self.opened.len();
+        // 字段过滤框：回车生效，与键名匹配框同口径（每敲一个字就 HSCAN 一次太吵）
+        cx.subscribe(&field_box, move |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.kv_field_filter_apply(kid, cx);
+            }
+        })
+        .detach();
         self.dock.add_tab(ix);
         self.active_tab = ix;
         cx.notify();
@@ -14941,12 +14961,14 @@ impl DaroApp {
     }
 
     /// 选中一个键并读值；force = 写回后重读（同一行不短路）。
+    /// 过滤词生效且选中的是 hash 时，值走 [`redis_driver::read_hash`] 的
+    /// HSCAN MATCH 分页路径，其余类型没有 field 概念、按原路径读。
     fn kv_select(
         &mut self,
         kid: u64,
         ix: usize,
         force: bool,
-        window: &mut Window,
+        handle: AnyWindowHandle,
         cx: &mut Context<Self>,
     ) {
         let Some(t) = self.opened.iter().find(|t| t.kid == kid) else {
@@ -14965,16 +14987,24 @@ impl DaroApp {
         let (db, key) = (k.db, meta.key);
         let conn_name = conn.name.clone();
         let params = backend::redis_params(&conn);
+        let needle = k.field_needle.clone();
+        let filtered_hash = meta.rtype == "hash" && !needle.is_empty();
         if let Some(k) = Self::kv_state_mut(&mut self.opened, kid) {
             k.sel = Some(ix);
             k.value = None;
-            k.value_loading = true;
             k.value_dirty = false;
             k.note = None;
             k.note_bad = false;
+            // 过滤路径自己管 loading（kv_hash_page 里置位），这里置了会被它当成在途
+            if !filtered_hash {
+                k.value_loading = true;
+            }
         }
         cx.notify();
-        let handle = window.window_handle();
+        if filtered_hash {
+            self.kv_hash_page(kid, true, handle, cx);
+            return;
+        }
         let entity = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let res = cx
@@ -14996,6 +15026,168 @@ impl DaroApp {
             });
         })
         .detach();
+    }
+
+    /// 过滤框回车：把输入落成生效的字段过滤词，再按它重读当前选中键。
+    /// 词没变不重复读；清空回车回到不过滤的原路径（总数口径跟着回到 HLEN）。
+    fn kv_field_filter_apply(&mut self, kid: u64, cx: &mut Context<Self>) {
+        let Some(k) = self
+            .opened
+            .iter()
+            .find(|t| t.kid == kid)
+            .and_then(|t| t.kstate.as_ref())
+        else {
+            return;
+        };
+        let needle = k.field_filter.read(cx).value().trim().to_string();
+        if needle == k.field_needle {
+            return;
+        }
+        let sel = k.sel;
+        if let Some(k) = Self::kv_state_mut(&mut self.opened, kid) {
+            k.field_needle = needle;
+        }
+        // 没选中键时只记下词：选中键的一刻按它读（kv_select 里判）
+        let (Some(ix), Some(handle)) = (sel, self.win) else {
+            return;
+        };
+        self.kv_select(kid, ix, true, handle, cx);
+    }
+
+    /// 过滤态的 hash 读一页：restart = 游标归零整页替换，否则拿 `field_cursor`
+    /// 往后追加（界面「载入更多」）。未过滤的 hash 不走这里。
+    fn kv_hash_page(
+        &mut self,
+        kid: u64,
+        restart: bool,
+        handle: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(t) = self.opened.iter().find(|t| t.kid == kid) else {
+            return;
+        };
+        let Some(conn) = self.conns.iter().find(|c| c.name == t.conn_name).cloned() else {
+            return;
+        };
+        let Some(k) = t.kstate.as_ref() else { return };
+        // 续页时上一轮没回来就别并行发；重扫是「以这次为准」，在途那页会被
+        // kv_hash_loaded 的口径校验丢掉
+        if !restart && k.value_loading {
+            return;
+        }
+        let Some(meta) = k.sel.and_then(|ix| k.keys.get(ix)).cloned() else {
+            return;
+        };
+        if meta.rtype != "hash" || k.field_needle.is_empty() {
+            return;
+        }
+        let cursor = if restart { 0 } else { k.field_cursor.unwrap_or(0) };
+        let (db, key, needle) = (k.db, meta.key, k.field_needle.clone());
+        let conn_name = conn.name.clone();
+        let params = backend::redis_params(&conn);
+        if let Some(k) = Self::kv_state_mut(&mut self.opened, kid) {
+            k.value_loading = true;
+            k.note = None;
+            k.note_bad = false;
+            if restart {
+                k.value = None;
+                k.field_cursor = Some(0);
+            }
+        }
+        cx.notify();
+        let entity = cx.entity().downgrade();
+        // 回执要按「发出去时的那把键 / 那个词」校验，读的那份只能另开一份给它
+        let (read_key, read_needle) = (key.clone(), needle.clone());
+        cx.spawn(async move |_, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    redis_driver::read_hash(
+                        &conn_name,
+                        &params,
+                        db,
+                        &read_key,
+                        &read_needle,
+                        cursor,
+                        redis_driver::VALUE_LIMIT,
+                    )
+                })
+                .await;
+            let _ = handle.update(cx, |_, _, app| {
+                let Some(ent) = entity.upgrade() else { return };
+                ent.update(app, |a, cx| {
+                    a.kv_hash_loaded(kid, key, needle, res, cx)
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 过滤态 hash 一页的回执：`kv_select` 换来的整页替换，「载入更多」按
+    /// field 去重追加（HSCAN 在 rehash 期间可能吐出重复项）。
+    /// 键或过滤词在这页在途期间变了，这页就是过期的，丢掉不铺上去。
+    fn kv_hash_loaded(
+        &mut self,
+        kid: u64,
+        key: Vec<u8>,
+        needle: String,
+        res: Result<redis_driver::HashPage, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(k) = Self::kv_state_mut(&mut self.opened, kid) else {
+            return;
+        };
+        k.value_loading = false;
+        let current = k
+            .sel
+            .and_then(|ix| k.keys.get(ix))
+            .map(|m| m.key.clone());
+        if current.as_deref() != Some(key.as_slice()) || k.field_needle != needle {
+            return;
+        }
+        match res {
+            Ok(page) => {
+                let redis_driver::HashPage { read, next } = page;
+                k.field_cursor = next;
+                let append = k.value.is_some();
+                if append {
+                    let existing: HashSet<Vec<u8>> = k
+                        .value
+                        .iter()
+                        .flat_map(|v| v.rows.iter())
+                        .map(|r| r.field_bytes.clone())
+                        .collect();
+                    let mut added = 0usize;
+                    if let Some(v) = k.value.as_mut() {
+                        for r in read.rows {
+                            if existing.contains(&r.field_bytes) {
+                                continue;
+                            }
+                            v.rows.push(r);
+                            added += 1;
+                        }
+                        v.total = read.total;
+                        v.truncated = read.truncated;
+                    }
+                    let (loaded, total) = (
+                        k.value.as_ref().map(|v| v.rows.len()).unwrap_or(0),
+                        read.total.unwrap_or(0),
+                    );
+                    k.note = Some(format!(
+                        "已载入 {loaded} 条匹配（哈希共 {total} 字段），本轮新增 {added}"
+                    ));
+                    k.note_bad = false;
+                } else {
+                    k.value = Some(read);
+                }
+            }
+            Err(e) => {
+                k.value = None;
+                k.note = Some(e);
+                k.note_bad = true;
+            }
+        }
+        cx.notify();
     }
 
     fn kv_value_loaded(
@@ -15085,6 +15277,12 @@ impl DaroApp {
         let Some(k) = t.kstate.as_ref() else { return };
         let Some(v) = k.value.as_ref() else { return };
         if !v.truncated || (v.rtype != "string" && v.rtype != "hash") {
+            return;
+        }
+        // 过滤态的 hash 按 HSCAN 游标续页，不能按条数跳（命中数与 HLEN 不同量纲）
+        if v.rtype == "hash" && !k.field_needle.is_empty() {
+            let handle = window.window_handle();
+            self.kv_hash_page(kid, false, handle, cx);
             return;
         }
         // string 按字节偏移续读；hash 按已载入的 field 条数续读。
@@ -15610,7 +15808,7 @@ impl DaroApp {
         else {
             return;
         };
-        self.kv_select(kid, ix, true, window, cx);
+        self.kv_select(kid, ix, true, window.window_handle(), cx);
     }
 
     /// Redis 键浏览页：左键列表 + 右值面板。
@@ -15762,7 +15960,8 @@ impl DaroApp {
                 .when(selected, |s| s.bg(to_hsla(p.selection)))
                 .when(!selected, move |s| s.hover(move |s| s.bg(hover)))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.kv_select(kid, ix, false, window, cx)
+                    let handle = window.window_handle();
+                    this.kv_select(kid, ix, false, handle, cx)
                 }))
                 .child(art::icon(
                     art::Glyph::Zed(ZedIcon::Key),
@@ -16241,11 +16440,47 @@ impl DaroApp {
                     );
                 }
                 let total = v.total.unwrap_or(v.rows.len() as i64);
-                let trunc = if v.truncated {
+                // 过滤态下 HLEN 是全部字段数、不是命中数，两个数都得说清
+                let filtering = !k.field_needle.is_empty();
+                let trunc = if filtering {
+                    format!(
+                        "匹配 {} 条（哈希共 {total} 字段）{}",
+                        v.rows.len(),
+                        if v.truncated { "，未扫完" } else { "" }
+                    )
+                } else if v.truncated {
                     format!("已载入 {} 条（共 {total} 条）", v.rows.len())
                 } else {
                     format!("共 {total} 条")
                 };
+                if vrows.is_empty() {
+                    vrows.push(
+                        div()
+                            .p(px(12.))
+                            .text_size(px(12.))
+                            .text_color(muted)
+                            .child(if filtering {
+                                "没有匹配的字段"
+                            } else {
+                                "该哈希没有字段"
+                            })
+                            .into_any_element(),
+                    );
+                }
+                let field_bar = h_flex()
+                    .h(px(30.))
+                    .flex_none()
+                    .px(px(8.))
+                    .items_center()
+                    .bg(chrome)
+                    .border_b_1()
+                    .border_color(soft)
+                    .child(
+                        div()
+                            .w(px(240.))
+                            .flex_none()
+                            .child(ui::field_input(&k.field_filter, self.dark, window, cx)),
+                    );
                 let add_btn = h_flex()
                     .id(rid("kv/hash/add"))
                     .h(px(22.))
@@ -16289,6 +16524,7 @@ impl DaroApp {
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
+                    .child(field_bar)
                     .child(
                         h_flex()
                             .h(px(26.))

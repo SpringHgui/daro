@@ -321,6 +321,34 @@ pub struct ScanPage {
     pub next: Option<u64>,
 }
 
+/// 把搜索词翻译成 SCAN / HSCAN 的 MATCH glob，让「输一段就命中包含它的条目」
+/// 成立：Redis 的 MATCH 只有 glob 且区分大小写，原样把 `site` 发下去只会命中
+/// 恰好等于 `site` 的键。已经带通配符的输入按用户写的走，不擅自改写他的 glob。
+pub fn fuzzy_glob(needle: &str) -> String {
+    if needle.is_empty() {
+        return String::new();
+    }
+    if needle.contains(['*', '?', '[', ']']) {
+        return needle.to_string();
+    }
+    let mut out = String::with_capacity(needle.len() * 3 + 2);
+    out.push('*');
+    for ch in needle.chars() {
+        if ch.is_ascii_alphabetic() {
+            // 字母进字符集，大小写各一个字节写法；中文等非 ASCII 原样拼进去
+            // （fnmatch 按字节匹配，把多字节字符塞进 [] 会碎）。
+            out.push('[');
+            out.push(ch.to_ascii_lowercase());
+            out.push(ch.to_ascii_uppercase());
+            out.push(']');
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('*');
+    out
+}
+
 /// SCAN 一轮 + 类型/TTL 流水线。存储细节（编码、字节数）只在选中时取，
 /// 见 [`read_value`]：一页几百个键都问 MEMORY USAGE 会拖慢整库。
 pub fn scan(
@@ -335,8 +363,9 @@ pub fn scan(
     with_conn(conn, p, db, |c| {
         let mut cmd = redis::cmd("SCAN");
         cmd.arg(cursor).arg("COUNT").arg(count.max(1));
-        if !pattern.is_empty() {
-            cmd.arg("MATCH").arg(pattern);
+        let glob = fuzzy_glob(pattern);
+        if !glob.is_empty() {
+            cmd.arg("MATCH").arg(glob);
         }
         if !rtype.is_empty() {
             cmd.arg("TYPE").arg(rtype);
@@ -636,8 +665,86 @@ pub fn read_value(
     })
 }
 
-// ── 写回 ─────────────────────────────────────────────────────────
+/// 过滤态 hash 的一页：`read_value` 那条无过滤路径拿 HLEN 当总数、按条数判
+/// 还有没有下页，加了 MATCH 之后这两样都不成立（命中总数要扫完才知道），
+/// 所以过滤走这条把 HSCAN 游标原样带回的路。
+pub struct HashPage {
+    pub read: ValueRead,
+    /// 下一轮 HSCAN 游标；None = 已扫完整哈希
+    pub next: Option<u64>,
+}
 
+pub fn read_hash(
+    conn: &str,
+    p: &Params,
+    db: u8,
+    key: &[u8],
+    needle: &str,
+    cursor: u64,
+    count: usize,
+) -> Result<HashPage, String> {
+    with_conn(conn, p, db, |c| {
+        let mut cmd = redis::cmd("HSCAN");
+        cmd.arg(key).arg(cursor).arg("COUNT").arg(count.max(1));
+        let glob = fuzzy_glob(needle);
+        if !glob.is_empty() {
+            cmd.arg("MATCH").arg(glob);
+        }
+        let (next, flat): (String, Vec<Vec<u8>>) = cmd.query(c).map_err(err)?;
+        let mut rows = Vec::new();
+        let mut it = flat.into_iter();
+        while let (Some(f), Some(v)) = (it.next(), it.next()) {
+            let value_preview = value_preview_of(&v);
+            rows.push(ValueRow {
+                label: bytes_display(&f),
+                value: v,
+                score: None,
+                index: None,
+                field_bytes: f,
+                value_preview,
+            });
+        }
+        // 表头那几项（类型 / TTL / 编码 / 占用）与字段数一次流水线问齐
+        let mut pipe = redis::pipe();
+        pipe.cmd("TYPE").arg(key);
+        pipe.cmd("TTL").arg(key);
+        pipe.cmd("OBJECT").arg("ENCODING").arg(key);
+        pipe.cmd("MEMORY").arg("USAGE").arg(key);
+        pipe.cmd("HLEN").arg(key);
+        let replies: Vec<Value> = pipe.query(c).unwrap_or_default();
+        let mut it = replies.into_iter();
+        let rtype = pop_text(&mut it, "hash");
+        if rtype != "hash" {
+            return Err(if rtype == "none" {
+                "键已不存在".to_string()
+            } else {
+                format!("该键不是 hash（{rtype}）")
+            });
+        }
+        let ttl = pop_int(&mut it, -1);
+        let encoding = pop_text(&mut it, "");
+        let size = pop_int(&mut it, 0);
+        let total = pop_int(&mut it, 0);
+        let next = next.parse::<u64>().unwrap_or(0);
+        Ok(HashPage {
+            read: ValueRead {
+                key: key.to_vec(),
+                rtype,
+                rows,
+                total: Some(total),
+                ttl,
+                // 游标没回 0 = 后面还有没扫完的字段，界面据此留「载入更多」
+                truncated: next != 0,
+                bytes: None,
+                encoding,
+                size,
+            },
+            next: (next != 0).then_some(next),
+        })
+    })
+}
+
+// ── 写回 ─────────────────────────────────────────────────────────
 pub fn set_string(
     conn: &str,
     p: &Params,
@@ -909,17 +1016,37 @@ mod tests {
 
     /// 最小 RESP 服务端：只答键列表与字符串读写用到的命令，够把往返次数、分页、
     /// 保存口径跑在真 socket 上。一条连接持续服务，顺带验证驱动复用同一会话。
-    /// 第二个返回值是「命令批次数」：一批 = 服务端一次读到的命令组，即往返次数。
-    fn serve(
-        keys: Vec<Vec<u8>>,
-        seed: Vec<u8>,
-    ) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    /// `batches` 是「命令批次数」：一批 = 服务端一次读到的命令组，即往返次数；
+    /// `cmds` 按顺序记下收到的命令，用来验驱动到底把什么参数发给了服务端。
+    struct Fake {
+        port: u16,
+        batches: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        cmds: std::sync::Arc<std::sync::Mutex<Vec<Vec<Vec<u8>>>>>,
+    }
+
+    impl Fake {
+        /// 最后一条该命令的参数（找不到返回 None）。断言「发出去的是什么」用。
+        fn last(&self, name: &str) -> Option<Vec<Vec<u8>>> {
+            let want = name.as_bytes();
+            self.cmds
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|c| c.first().map(|a| a.to_ascii_uppercase()).as_deref() == Some(want))
+                .cloned()
+        }
+    }
+
+    fn serve(keys: Vec<Vec<u8>>, seed: Vec<u8>) -> Fake {
         use std::io::{Read, Write};
         use std::sync::atomic::{AtomicUsize, Ordering};
         let lst = std::net::TcpListener::bind("127.0.0.1:0").expect("占用本地端口");
         let port = lst.local_addr().unwrap().port();
         let batches = std::sync::Arc::new(AtomicUsize::new(0));
         let counted = batches.clone();
+        let cmds = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let logged = cmds.clone();
         std::thread::spawn(move || {
             let Ok(mut sock) = lst.accept().map(|(s, _)| s) else {
                 return;
@@ -932,6 +1059,7 @@ mod tests {
                 while let Some((cmd, used)) = parse_command(&buf) {
                     buf.drain(..used);
                     handled += 1;
+                    logged.lock().unwrap().push(cmd.clone());
                     let out = reply(&cmd, &keys, &mut value);
                     if sock.write_all(&out).is_err() {
                         return;
@@ -946,8 +1074,21 @@ mod tests {
                 }
             }
         });
-        (port, batches)
+        Fake {
+            port,
+            batches,
+            cmds,
+        }
     }
+
+    /// 假哈希的字段：5 条，够把「这页没扫完」和「下一页扫完」两种游标都跑到。
+    const HASH: [(&str, &str); 5] = [
+        ("182225", r#"{"siteid":182225}"#),
+        ("gh_ff1449cb7571", r#"{"siteid":181035}"#),
+        ("181115", r#"{"siteid":181115}"#),
+        ("gh_402d5eac44ba", r#"{"siteid":1017}"#),
+        ("11064", r#"{"siteid":11064}"#),
+    ];
 
     /// 单条命令的回包；未知命令一律 +OK（握手用）。
     fn reply(cmd: &[Vec<u8>], keys: &[Vec<u8>], value: &mut Vec<u8>) -> Vec<u8> {
@@ -966,10 +1107,42 @@ mod tests {
                 }
                 out
             }
-            b"TYPE" => b"+string\r\n".to_vec(),
+            b"TYPE" => {
+                // SITE 是测试里那个哈希键，其余按字符串答
+                if cmd.get(1).is_some_and(|k| k.as_slice() == b"SITE") {
+                    b"+hash\r\n".to_vec()
+                } else {
+                    b"+string\r\n".to_vec()
+                }
+            }
             b"TTL" => b":3600\r\n".to_vec(),
             b"OBJECT" => bulk(b"raw"),
             b"MEMORY" | b"STRLEN" => int(value.len() as i64),
+            b"HLEN" => int(HASH.len() as i64),
+            b"HSCAN" => {
+                // 游标按「字段下标」建模（真 Redis 回的是内部桶号），COUNT 决定
+                // 一页几条；扫完回 0。MATCH 在这里不参与过滤——本用例验的是驱动
+                // 把 glob 发出去、把游标接回来，不是重造 fnmatch。
+                let from = arg(2).unwrap_or(0).max(0) as usize;
+                let count = cmd
+                    .iter()
+                    .position(|a| a.eq_ignore_ascii_case(b"COUNT"))
+                    .and_then(|ix| cmd.get(ix + 1))
+                    .and_then(|a| std::str::from_utf8(a).ok())
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(2);
+                let next = from.saturating_add(count).min(HASH.len());
+                // 真 Redis 扫完回 0，这里同样：最后一条发完就把游标归零
+                let cur = if next >= HASH.len() { 0 } else { next };
+                let mut out = b"*2\r\n".to_vec();
+                out.extend_from_slice(&bulk(cur.to_string().as_bytes()));
+                out.extend_from_slice(format!("*{}\r\n", (next - from) * 2).as_bytes());
+                for (f, v) in &HASH[from..next] {
+                    out.extend_from_slice(&bulk(f.as_bytes()));
+                    out.extend_from_slice(&bulk(v.as_bytes()));
+                }
+                out
+            }
             b"GETRANGE" => {
                 let from = arg(2).unwrap_or(0);
                 let to = arg(3).unwrap_or(-1).min(value.len() as i64 - 1);
@@ -1035,10 +1208,10 @@ mod tests {
     fn string_under_threshold_arrives_whole() {
         // 用户报的那个尺寸：两万像素的 JSON 配置，旧代码只给前 1000 字节
         let raw: Vec<u8> = (0..20445usize).map(|i| b'a' + (i % 26) as u8).collect();
-        let (port, _) = serve(vec![b"BXConfig".to_vec()], raw.clone());
+        let f = serve(vec![b"BXConfig".to_vec()], raw.clone());
         let p = Params {
             host: "127.0.0.1".into(),
-            port,
+            port: f.port,
             user: String::new(),
             password: String::new(),
         };
@@ -1057,10 +1230,10 @@ mod tests {
         let raw: Vec<u8> = (0..STRING_FULL_LIMIT + 70_000)
             .map(|i| (i % 251) as u8)
             .collect();
-        let (port, _) = serve(vec![b"big".to_vec()], raw.clone());
+        let f = serve(vec![b"big".to_vec()], raw.clone());
         let p = Params {
             host: "127.0.0.1".into(),
-            port,
+            port: f.port,
             user: String::new(),
             password: String::new(),
         };
@@ -1080,10 +1253,10 @@ mod tests {
 
     #[test]
     fn save_writes_the_payload_back_byte_for_byte() {
-        let (port, _) = serve(vec![b"cfg".to_vec()], vec![b'x'; 5000]);
+        let f = serve(vec![b"cfg".to_vec()], vec![b'x'; 5000]);
         let p = Params {
             host: "127.0.0.1".into(),
-            port,
+            port: f.port,
             user: String::new(),
             password: String::new(),
         };
@@ -1098,10 +1271,10 @@ mod tests {
     #[test]
     fn key_page_costs_two_round_trips() {
         let keys: Vec<Vec<u8>> = (0..200).map(|i| format!("20261114_{i:04}").into_bytes()).collect();
-        let (port, batches) = serve(keys.clone(), vec![b'x'; 10]);
+        let f = serve(keys.clone(), vec![b'x'; 10]);
         let p = Params {
             host: "127.0.0.1".into(),
-            port,
+            port: f.port,
             user: String::new(),
             password: String::new(),
         };
@@ -1114,7 +1287,100 @@ mod tests {
         );
         // 一页只该花两次往返：SCAN 一次、元数据流水线一次。逐键串问会是 401 次，
         // 杭州那台库上按 30ms 一个来回算就是十几秒。
-        let got = batches.load(std::sync::atomic::Ordering::Relaxed);
+        let got = f.batches.load(std::sync::atomic::Ordering::Relaxed);
         assert!(got <= 4, "往返批次 = {got}，元数据没走流水线？");
+    }
+
+    #[test]
+    fn plain_word_is_wrapped_into_a_glob() {
+        // Redis 的 MATCH 只有 glob：不补 *，界面输 `site` 就只剩恰好等于 site 的键命中
+        assert_eq!(fuzzy_glob(""), "");
+        assert_eq!(fuzzy_glob("site"), "*[sS][iI][tT][eE]*");
+        // 中文没有大小写可言，原样拼进去（塞进 [] 会按字节切碎）
+        assert_eq!(fuzzy_glob("保信"), "*保信*");
+        // 自己写了通配符的按用户的话为准，不擅自改写他的 glob
+        assert_eq!(fuzzy_glob("user:*"), "user:*");
+        assert_eq!(fuzzy_glob("*_2026?"), "*_2026?");
+    }
+
+    #[test]
+    fn key_search_sends_the_wrapped_glob() {
+        let f = serve(vec![b"SITE".to_vec()], vec![b'x'; 4]);
+        let p = Params {
+            host: "127.0.0.1".into(),
+            port: f.port,
+            user: String::new(),
+            password: String::new(),
+        };
+        scan("verify-glob", &p, 0, 0, "site", "", 200).unwrap();
+        let cmd = f.last("SCAN").expect("SCAN 得发出去");
+        let ix = cmd
+            .iter()
+            .position(|a| a.eq_ignore_ascii_case(b"MATCH"))
+            .expect("有搜索词就得带 MATCH");
+        assert_eq!(
+            cmd.get(ix + 1).map(|a| a.as_slice()),
+            Some(&b"*[sS][iI][tT][eE]*"[..]),
+            "发出去的是补好通配符的 glob，不是原始搜索词"
+        );
+    }
+
+    #[test]
+    fn filtered_hash_carries_glob_and_cursor_to_the_server() {
+        let f = serve(vec![b"SITE".to_vec()], vec![b'x'; 4]);
+        let p = Params {
+            host: "127.0.0.1".into(),
+            port: f.port,
+            user: String::new(),
+            password: String::new(),
+        };
+        let first = read_hash("verify-hash", &p, 0, b"SITE", "gh_", 0, 2).unwrap();
+        assert_eq!(first.read.rows.len(), 2);
+        assert_eq!(first.next, Some(2), "游标没回 0 就是还没扫完");
+        assert!(first.read.truncated, "没扫完得让界面留着「载入更多」");
+        assert_eq!(first.read.total, Some(HASH.len() as i64), "总数是 HLEN 的字段数");
+        assert_eq!(first.read.rtype, "hash");
+        let cmd = f.last("HSCAN").expect("HSCAN 得发出去");
+        let ix = cmd
+            .iter()
+            .position(|a| a.eq_ignore_ascii_case(b"MATCH"))
+            .expect("过滤词得发成 MATCH");
+        assert_eq!(
+            cmd.get(ix + 1).map(|a| a.as_slice()),
+            Some(&b"*[gG][hH]_*"[..]),
+            "字段过滤与键搜索同一套 glob 口径"
+        );
+        // 续页拿上一轮的游标接着扫，扫完游标回 0 → truncated 落回 false
+        let second = read_hash("verify-hash", &p, 0, b"SITE", "gh_", first.next.unwrap(), 5)
+            .unwrap();
+        assert_eq!(second.read.rows.len(), 3);
+        assert_eq!(second.next, None);
+        assert!(!second.read.truncated, "扫完了就不该再让「载入更多」亮着");
+        let cmd = f.last("HSCAN").unwrap();
+        assert_eq!(
+            cmd.get(2).map(|a| a.as_slice()),
+            Some(&b"2"[..]),
+            "续读得带上游标，不能每次从 0 重扫"
+        );
+    }
+
+    #[test]
+    fn unfiltered_hash_read_sends_no_match() {
+        // 两条读路径别互相污染：没过滤词时仍按条数翻页，且不发 MATCH
+        let f = serve(vec![b"SITE".to_vec()], vec![b'x'; 4]);
+        let p = Params {
+            host: "127.0.0.1".into(),
+            port: f.port,
+            user: String::new(),
+            password: String::new(),
+        };
+        let v = read_value("verify-plain", &p, 0, b"SITE", 0, 2).unwrap();
+        assert_eq!(v.rows.len(), 2);
+        assert!(v.truncated, "{} 个字段只拿 2 个，还有下页", HASH.len());
+        let cmd = f.last("HSCAN").unwrap();
+        assert!(
+            cmd.iter().all(|a| !a.eq_ignore_ascii_case(b"MATCH")),
+            "没有过滤词就不该发 MATCH"
+        );
     }
 }
