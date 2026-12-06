@@ -151,7 +151,7 @@ pub fn design_change_sql(kind: DbKind, schema: &str, table: &str, ds: &DesignerS
         }
         stmts.push(alter(&format!(
             "ADD COLUMN {}",
-            crate::design_col_sql(is_mysql, c)
+            crate::design_col_sql(kind, c)
         )));
     }
     for b in &ds.baseline {

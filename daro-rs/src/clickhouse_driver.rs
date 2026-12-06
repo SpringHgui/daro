@@ -643,6 +643,22 @@ pub fn try_list_matviews(p: &Params, db: &str) -> Result<Vec<String>, String> {
     )
 }
 
+/// 用户自定义函数（SQL UDF / 可执行 UDF）。ClickHouse 没有存储过程，UDF 也是
+/// 服务端全局对象，不属于某一个库；树上仍然挂在展开的那个库下面，避免为了
+/// 几个函数多造一层节点。
+///
+/// `system.functions.create_query` 在新版标了弃用但仍在；真被移除时退到
+/// `system.user_defined_functions`（可执行 UDF 的目录表）。
+pub fn try_list_routines(p: &Params) -> Result<Vec<String>, String> {
+    match catalog_list(
+        p,
+        "SELECT name FROM system.functions WHERE create_query <> '' ORDER BY name",
+    ) {
+        Ok(names) => Ok(names),
+        Err(_) => catalog_list(p, "SELECT name FROM system.user_defined_functions ORDER BY name"),
+    }
+}
+
 /// 某表的列元数据。`is_in_primary_key` 给排序键内的列打主键标记——ClickHouse 的
 /// 「主键」是排序键，既不唯一也不约束插入，这里只用作行身份。
 pub fn try_table_columns(p: &Params, db: &str, table: &str) -> Result<Vec<ColMeta>, String> {

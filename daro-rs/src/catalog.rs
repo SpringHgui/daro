@@ -454,7 +454,7 @@ pub fn has_category(kind: DbKind, cat: usize) -> bool {
     match cat {
         // 实体化视图：PG / ClickHouse / Oracle 有（MySQL / SQL Server / Mongo 没有）
         2 => matches!(kind, DbKind::PostgreSql | DbKind::ClickHouse | DbKind::Oracle),
-        // SQLite / MongoDB / Redis / ClickHouse 没有存储例程
+        // SQLite / Access / MongoDB / Redis 没有 SQL 例程；ClickHouse 有 UDF
         3 => matches!(
             kind,
             DbKind::MySql
@@ -463,6 +463,7 @@ pub fn has_category(kind: DbKind, cat: usize) -> bool {
                 | DbKind::SqlServer
                 | DbKind::Snowflake
                 | DbKind::Oracle
+                | DbKind::ClickHouse
         ),
         _ => true,
     }
@@ -689,14 +690,15 @@ pub(crate) fn query_objects(conn: &Connection, db: &str, schema: &str, cat: usiz
                 _ => Ok(Vec::new()),
             }
         }
-        // ClickHouse 的表 / 视图 / 物化视图全在 system.tables 里按 engine 区分，
-        // 没有存储例程这一类
+        // ClickHouse 的表 / 视图 / 物化视图全在 system.tables 里按 engine 区分；
+        // 函数读 system.functions 的自定义函数（UDF 是服务端全局对象）
         DbKind::ClickHouse => {
             let params = backend::clickhouse_params(conn, db);
             match cat {
                 0 => clickhouse_driver::try_list_tables(&params, db),
                 1 => clickhouse_driver::try_list_views(&params, db),
                 2 => clickhouse_driver::try_list_matviews(&params, db),
+                3 => clickhouse_driver::try_list_routines(&params),
                 _ => Ok(Vec::new()),
             }
         }
@@ -1161,4 +1163,27 @@ fn bump_epoch(conn: &str) -> u64 {
     let e = map.entry(conn.to_string()).or_insert(0);
     *e += 1;
     *e
+}
+
+#[cfg(test)]
+mod routine_category_tests {
+    use super::*;
+
+    #[test]
+    fn routine_category_matches_engine_support() {
+        for kind in [
+            DbKind::MySql,
+            DbKind::MariaDb,
+            DbKind::PostgreSql,
+            DbKind::SqlServer,
+            DbKind::Oracle,
+            DbKind::Snowflake,
+            DbKind::ClickHouse,
+        ] {
+            assert!(has_category(kind, 3), "{kind:?} 应当有函数分类");
+        }
+        for kind in [DbKind::SQLite, DbKind::Access, DbKind::MongoDb, DbKind::Redis] {
+            assert!(!has_category(kind, 3), "{kind:?} 不应当有函数分类");
+        }
+    }
 }

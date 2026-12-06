@@ -34,6 +34,7 @@ mod oracle_driver;
 mod ncx_export_dialog;
 mod sqlite_driver;
 mod pg_driver;
+mod routine;
 mod redis_driver;
 mod mongo_driver;
 mod sqlserver_driver;
@@ -63,6 +64,10 @@ mod theme_dialog;
 mod extensions_dialog;
 mod db_extensions_dialog;
 mod column_dialog;
+mod designer_input;
+use designer_input::{DesignGridInput, DesignTypeMenu};
+mod designer_rows;
+use designer_rows::{DesignRowGrid, DesignRowSelection};
 mod hash_value_dialog;
 mod mcp_page;
 mod favorites;
@@ -1396,8 +1401,8 @@ fn wire_global_keys(root: Entity<DaroApp>, win: AnyWindowHandle, cx: &mut App) {
     cx.on_action::<GridPaste>(move |_, cx| {
         let root = root_paste.clone();
         cx.defer(move |cx| {
-            let _ = win.update(cx, |_, _, cx| {
-                root.update(cx, |this, cx| this.edit_paste(cx));
+            let _ = win.update(cx, |_, window, cx| {
+                root.update(cx, |this, cx| this.edit_paste(window, cx));
             });
         });
     });
@@ -1899,17 +1904,17 @@ struct OpenTab {
     /// 数据页签的取数结果（可编辑工作集）；设计 / 查询页签恒空。
     /// mock 档把它物化成真实二维表：编辑 / 增删改的是这份副本而不是
     /// 每帧现算的 mock_cell，行为与参考界面的「改了没保存」一致。
-    /// 行按 `Arc` 共享：基线 / 撤销快照只克隆指针列表，改格才复制那一行。
-    data: Vec<db_types::Row>,
+    /// 工作集、基线和快照共享整页；编辑时按需复制行列表和被修改的行。
+    data: Arc<Vec<db_types::Row>>,
     /// 上次「应用」✓ 时的快照；「撤销」× / 刷新把 data 退回这里。
-    baseline: Vec<db_types::Row>,
+    baseline: Arc<Vec<db_types::Row>>,
     /// 当前列形：数据页来自真库（SQLite）或 MOCK_COLUMNS；查询 / 设计页恒空。
     cols: Vec<db_types::ColMeta>,
     /// data 每行的身份，写回时原样送回驱动：SQLite 是单元素 rowid，
     /// mock / 无 rowid 表为空向量。
-    row_keys: Vec<db_types::RowKey>,
+    row_keys: Arc<Vec<db_types::RowKey>>,
     /// 基线时点的行身份；「应用」时与 row_keys 比对得出删除行。
-    baseline_row_keys: Vec<db_types::RowKey>,
+    baseline_row_keys: Arc<Vec<db_types::RowKey>>,
     /// 新增、尚未「应用」的行：显示时永远排在排序结果之后（参考界面同款——
     /// 新行贴在网格尾部、行头带 *，「应用」后才并进 data 参与排序）。
     inserted: Vec<Vec<String>>,
@@ -1987,10 +1992,10 @@ impl GridSel {
 /// 交织时，逆操作很容易算错；页大小有上限，整页快照更稳。
 #[derive(Clone)]
 struct GridSnapshot {
-    /// 行按 `Arc` 共享：快照只克隆指针，不复制单元格。
-    data: Vec<db_types::Row>,
+    /// 快照共享行列表和行内容，改动时才复制。
+    data: Arc<Vec<db_types::Row>>,
     inserted: Vec<Vec<String>>,
-    row_keys: Vec<db_types::RowKey>,
+    row_keys: Arc<Vec<db_types::RowKey>>,
     cell: (usize, usize),
     sel: Option<GridSel>,
 }
@@ -2076,7 +2081,8 @@ impl OpenTab {
     /// 工作集相对基线有变化（⇒ 页签前缀 * / 导航条 ✓× 可用）。
     /// 设计 / 查询页签两者恒空 → 恒 false。
     fn dirty(&self) -> bool {
-        self.data != self.baseline || !self.inserted.is_empty()
+        (!Arc::ptr_eq(&self.data, &self.baseline) && self.data != self.baseline)
+            || !self.inserted.is_empty()
     }
 
     fn grid_snapshot(&self) -> GridSnapshot {
@@ -2124,6 +2130,11 @@ impl OpenTab {
     /// 待应用统计：(改动格数, 新增行, 删除行)。和基线比时优先按行身份对齐；
     /// demo / 无行标识的表退回同下标对齐（删行后可能把后面的行算成改动）。
     fn grid_pending(&self) -> (usize, usize, usize) {
+        if Arc::ptr_eq(&self.data, &self.baseline)
+            && Arc::ptr_eq(&self.row_keys, &self.baseline_row_keys)
+        {
+            return (0, self.inserted.len(), 0);
+        }
         let has_key = self.row_keys.iter().any(|k| !k.is_empty());
         let changed = grid_align_base(
             &self.row_keys,
@@ -2194,7 +2205,7 @@ impl OpenTab {
 
 /// 设计表页签里的一列。mock 档取 Flutter 版 DesignColumn 里字段页用得到的
 /// 最小集；字段名与含义一一对应。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct DesignCol {
     name: String,
     ty: String,
@@ -2208,10 +2219,10 @@ struct DesignCol {
     collation: String,
     /// PG「虚拟类型」：空 / ALWAYS / BY DEFAULT（MySQL 无此概念）
     identity: String,
-    /// MySQL / MariaDB 生成列的表达式（空 = 普通列）。回写 DDL 时必须带上，
+    /// 生成列的表达式（空 = 普通列）。回写 DDL 时必须带上，
     /// 否则建出来的表把生成列退化成普通列。
     gen_expr: String,
-    /// 生成列的物化方式：VIRTUAL / STORED（空 = 库默认，即 VIRTUAL）
+    /// 生成列的物化方式：VIRTUAL / STORED。
     gen_kind: String,
 }
 
@@ -2238,7 +2249,7 @@ impl Default for DesignCol {
 /// 索引里的一列。参考界面「索引 → 字段」浮层一行七格：
 /// 名称 / 排序规则模式 / 排序规则 / 运算符类别模式 / 运算符类别 / 排序顺序 /
 /// Nulls 排序，这里一一对应；空串 = 用数据库默认（不写进 DDL）。
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 struct IndexField {
     name: String,
     /// 排序规则模式（pg_catalog），只有文本列才有
@@ -2286,6 +2297,88 @@ fn index_type_is_text(ty: &str) -> bool {
         ty.trim().to_ascii_lowercase().as_str(),
         "text" | "varchar" | "character varying" | "char" | "character" | "bpchar" | "citext"
     )
+}
+
+struct DesignFieldProperties {
+    collation: bool,
+    array_dimensions: usize,
+    auto_increment: bool,
+    identity: bool,
+    default_supported: bool,
+}
+
+impl DesignFieldProperties {
+    fn of(kind: mock::DbKind, col: &DesignCol) -> Self {
+        use mock::DbKind::*;
+
+        let ty = col.ty.trim().to_ascii_lowercase();
+        let mut base = ty.as_str();
+        let mut array_dimensions = 0;
+        if kind == PostgreSql {
+            while let Some((item, _)) = base.strip_suffix(']').and_then(|s| s.rsplit_once('[')) {
+                array_dimensions += 1;
+                base = item.trim_end();
+            }
+            if let Some(item) = base.strip_suffix(" array") {
+                array_dimensions = array_dimensions.max(1);
+                base = item.trim_end();
+            }
+        }
+        if let Some((name, _)) = base.split_once('(') {
+            base = name.trim_end();
+        }
+        if kind.is_mysql_flavor() {
+            while let Some(name) = [" unsigned", " signed", " zerofill", " binary"]
+                .iter()
+                .find_map(|suffix| base.strip_suffix(suffix))
+            {
+                base = name.trim_end();
+            }
+        }
+        let generated = !col.gen_expr.trim().is_empty();
+        let integer = matches!(
+            base,
+            "int" | "integer" | "smallint" | "bigint" | "int2" | "int4" | "int8"
+        );
+        let collation = match kind {
+            PostgreSql => index_type_is_text(base) || base == "name",
+            MySql | MariaDb => matches!(
+                base,
+                "char" | "character" | "varchar" | "character varying" | "nchar" | "nvarchar"
+                    | "national char" | "national character" | "national varchar"
+                    | "text" | "tinytext" | "mediumtext" | "longtext" | "enum" | "set"
+                    | "long varchar" | "long"
+            ),
+            SqlServer => matches!(base, "char" | "varchar" | "text" | "nchar" | "nvarchar" | "ntext"),
+            _ => false,
+        };
+        Self {
+            collation,
+            array_dimensions,
+            auto_increment: kind.is_mysql_flavor()
+                && !generated
+                && (integer || matches!(base, "tinyint" | "mediumint" | "int1" | "int3")),
+            identity: kind == PostgreSql && array_dimensions == 0 && integer && !generated,
+            default_supported: matches!(kind, MySql | MariaDb | PostgreSql | SqlServer | SQLite)
+                && !(kind == SqlServer && matches!(base, "timestamp" | "rowversion")),
+        }
+    }
+
+    fn identity_mode(&self, col: &DesignCol) -> Option<&'static str> {
+        if !self.identity {
+            return None;
+        }
+        ["ALWAYS", "BY DEFAULT"]
+            .into_iter()
+            .find(|mode| mode.eq_ignore_ascii_case(col.identity.trim()))
+    }
+
+    fn default_allowed(&self, col: &DesignCol) -> bool {
+        self.default_supported
+            && col.gen_expr.trim().is_empty()
+            && !(self.auto_increment && col.auto_inc)
+            && self.identity_mode(col).is_none()
+    }
 }
 
 impl IndexField {
@@ -2421,7 +2514,7 @@ fn index_method_sql(method: &str) -> Option<String> {
 
 /// 设计表页签里的一个索引：名称 / 字段列表 / 方法 / 唯一 / 并发 / 注释，
 /// 外加参考界面底部那七行索引属性（PG 的存储参数，MySQL 不生成）。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct DesignIndex {
     name: String,
     /// 组成索引的列，顺序即索引列序
@@ -2691,7 +2784,7 @@ fn design_index_sql_at(
 
 /// 设计表页签里的一个外键（迁移自 Flutter `DesignForeignKey` 的常用子集：
 /// 名称 / 字段 / 引用表 / 引用字段 / 删除时 / 更新时 / 注释）。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct DesignForeignKey {
     name: String,
     columns: String,
@@ -3541,7 +3634,7 @@ fn read_pg_design(
              COALESCE(pg_get_expr(d.adbin, d.adrelid), ''), \
              COALESCE(col_description(a.attrelid, a.attnum), ''), \
              COALESCE((SELECT collname FROM pg_collation WHERE oid = a.attcollation), ''), \
-             a.attidentity \
+             a.attidentity, a.attndims, COALESCE(to_jsonb(a)->>'attgenerated', '') \
              FROM pg_attribute a \
              JOIN pg_class cl ON cl.oid = a.attrelid \
              JOIN pg_namespace nc ON nc.oid = cl.relnamespace \
@@ -3553,10 +3646,19 @@ fn read_pg_design(
     )?;
     let mut meta = DesignMeta::default();
     for r in col_rows {
-        if r.len() < 7 {
+        if r.len() < 9 {
             continue;
         }
-        let (ty, len, dec) = split_column_type(&r[1]);
+        let (mut ty, len, dec) = split_column_type(&r[1]);
+        let dimensions = r[7].parse::<u16>().unwrap_or_default();
+        if ty.ends_with("[]") && dimensions > 1 {
+            ty.push_str(&"[]".repeat(usize::from(dimensions - 1)));
+        }
+        let generated = match r[8].as_str() {
+            "s" => "STORED",
+            "v" => "VIRTUAL",
+            _ => "",
+        };
         meta.cols.push(DesignCol {
             name: r[0].clone(),
             ty,
@@ -3566,16 +3668,15 @@ fn read_pg_design(
             pk: false,
             auto_inc: false,
             comment: r[4].clone(),
-            default: r[3].clone(),
+            default: if generated.is_empty() { r[3].clone() } else { String::new() },
             collation: r[5].clone(),
             identity: match r[6].as_str() {
                 "a" => "ALWAYS".into(),
                 "d" => "BY DEFAULT".into(),
                 _ => String::new(),
             },
-            // 生成列目前只在 MySQL/MariaDB 回读，其余引擎走默认值
-            gen_expr: String::new(),
-            gen_kind: String::new(),
+            gen_expr: if generated.is_empty() { String::new() } else { r[3].clone() },
+            gen_kind: generated.into(),
         });
     }
 
@@ -4222,7 +4323,7 @@ fn design_trigger_blank(t: &DesignTrigger) -> bool {
 
 /// 唯一键 / 检查子页的「名称 + 内容」模型：唯一键的内容是字段列表，
 /// 检查的内容是布尔表达式；注释与「无继承」按各自子页的参考图补齐。
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 struct DesignPair {
     name: String,
     value: String,
@@ -4237,7 +4338,7 @@ struct DesignPair {
 /// 字段按三方言的共同交集取：名字 / 类型 / 模式 / 默认值。
 /// MySQL 的 INOUT、SQL Server 的 OUTPUT、PG 的 INOUT 在「模式」一列里
 /// 用同一套文本表达，生成 DDL 时按方言分别翻译。
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub(crate) struct DesignParam {
     pub name: String,
     pub ty: String,
@@ -4449,7 +4550,7 @@ struct DesignOptions {
 
 /// 排除约束（仅 PostgreSQL 生成 DDL）：元素串形如 `room WITH =`，
 /// 方法是索引访问方法（gist / spgist / gin …），谓词是不带 WHERE 的条件。
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 struct DesignExclude {
     name: String,
     elements: String,
@@ -4585,7 +4686,7 @@ struct ExcludeElementsEditor {
 
 /// 规则（仅 PostgreSQL）：CREATE RULE "name" AS ON event [WHERE (…) DO …]。
 /// 启用默认勾上（参考图种子行）；PG 的规则没有 ENABLE / DISABLE 语法，仅展示。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct DesignRule {
     name: String,
     event: String,
@@ -4614,7 +4715,7 @@ impl Default for DesignRule {
 const RULE_ACTIONS: [&str; 2] = ["ALSO", "INSTEAD"];
 
 /// 触发器（三方言）：MySQL 按事件拆条、PG 引用函数、SQL Server 语句级内联主体
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 struct DesignTrigger {
     name: String,
     timing: String,
@@ -4951,8 +5052,26 @@ pub fn design_function_sql(
             };
             format!("CREATE PROCEDURE {qualified} {args}\nAS\n{body}\n")
         }
+        // 这三档由 routine 方言层统一拼装：Oracle 的 PL/SQL 体、Snowflake 的
+        // SQL UDF、ClickHouse 的标量 UDF 各有自己的语法，不硬塞进上面三支。
+        mock::DbKind::Oracle | mock::DbKind::Snowflake | mock::DbKind::ClickHouse => {
+            routine::create_sql(kind, schema, name, &to_routine_params(params), ret, body)
+        }
         _ => format!("-- 当前方言（{}）暂不支持函数 / 存储过程定义\n", kind.label()),
     }
+}
+
+/// 设计器参数行 → 方言层的参数（两边字段同名，但分属界面 / 数据层）。
+fn to_routine_params(params: &[DesignParam]) -> Vec<routine::Param> {
+    params
+        .iter()
+        .map(|p| routine::Param {
+            name: p.name.clone(),
+            ty: p.ty.clone(),
+            mode: p.mode.clone(),
+            default: p.default.clone(),
+        })
+        .collect()
 }
 
 /// 函数 / 存储过程的参数校验：名字与类型必填（不重名），PG 之外不允许 OUT。
@@ -5062,6 +5181,8 @@ struct TriggerFieldsEditor {
 /// SQL 预览页的「之前」与「更改」脚本也从这批基线出发。
 #[derive(Clone)]
 pub(crate) struct DesignerState {
+    row_selection: Option<DesignRowSelection>,
+    type_menu: Option<DesignTypeMenu>,
     pub(crate) popup: Option<DesignPopup>,
     /// 各子页表头拖动后的列宽：key = (子页, 列序号)
     pub(crate) widths: HashMap<(usize, usize), f32>,
@@ -5070,6 +5191,7 @@ pub(crate) struct DesignerState {
     /// 网格与属性面板之间那条缝拖出来的高：key = 缝位（D_SPLIT_*），
     /// 没拖过的子页保持该属性面板的固有高。
     pub(crate) props_h: HashMap<u32, f32>,
+    field_props_scroll: ScrollHandle,
     /// 各子页网格的滚动句柄（key = 子页）：滚轮当方向键挪锚点行，
     /// 与数据页网格同款，只有锚点行要出视口时才跟滚。
     pub(crate) grid_scrolls: HashMap<usize, ScrollHandle>,
@@ -5165,6 +5287,15 @@ pub(crate) struct DesignerState {
     pub(crate) baseline_ret_ty: String,
     /// 函数设计器「返回值」子页的常驻编辑器
     pub(crate) ret_edit: Option<Entity<InputState>>,
+    /// 从真库读回的例程信息：函数 / 过程、参数签名、DROP 与 CALL 都靠它。
+    /// 没有时（新建页）按设计器参数临时拼一份。
+    pub(crate) routine: Option<routine::Info>,
+    /// true = 「定义」页放的是服务端原样 DDL，保存按原文下发，
+    /// 不走参数 / 返回值 / 正文的拼装器。
+    pub(crate) routine_raw: bool,
+    /// 只读引擎（Snowflake / ClickHouse）的例程页：可看可复制 SQL，
+    /// 保存入口关掉，不假装能写库。
+    pub(crate) readonly: bool,
     /// 实体化视图「刷新选项」：PG 的 CONCURRENTLY
     pub(crate) matview_concurrent: bool,
     pub(crate) baseline_matview_concurrent: bool,
@@ -5660,24 +5791,40 @@ fn design_col_alter(
             }
             Ok(vec![alter(&format!(
                 "MODIFY COLUMN {}",
-                design_col_sql(true, c)
+                design_col_sql(kind, c)
             ))])
         }
         mock::DbKind::PostgreSql => {
+            if c.gen_expr != b.gen_expr || c.gen_kind != b.gen_kind {
+                return Err(format!("列「{name}」的生成表达式改动还没接（PostgreSQL）"));
+            }
             let col = q(name);
             let mut out = Vec::new();
             let type_changed = design_full_type(c) != design_full_type(b);
             let ty = design_full_type(c);
+            let properties = DesignFieldProperties::of(kind, c);
+            let old_properties = DesignFieldProperties::of(kind, b);
+            let identity = properties.identity_mode(c);
+            let old_identity = old_properties.identity_mode(b);
+            let default = if properties.default_allowed(c) { c.default.trim() } else { "" };
+            let old_default = if old_properties.default_allowed(b) { b.default.trim() } else { "" };
+            if old_identity.is_some() && identity.is_none() {
+                out.push(alter(&format!("ALTER COLUMN {col} DROP IDENTITY")));
+            }
             // 改类型时 PG 不会自动套赋值转换（text→integer 之类直接报错），
             // 必须显式给 USING；旧默认值先摘掉，改完再按源的默认值补回。
-            if type_changed && !b.default.trim().is_empty() {
+            let dropped_early = (type_changed || identity.is_some()) && !old_default.is_empty();
+            if dropped_early {
                 out.push(alter(&format!("ALTER COLUMN {col} DROP DEFAULT")));
             }
             if type_changed || c.collation != b.collation {
-                let collate = if c.collation.trim().is_empty() {
-                    String::new()
-                } else {
+                let collate = if properties.collation
+                    && !c.collation.trim().is_empty()
+                    && !c.collation.trim().eq_ignore_ascii_case("default")
+                {
                     format!(" COLLATE {}", q(c.collation.trim()))
+                } else {
+                    String::new()
                 };
                 let using = if type_changed {
                     format!(" USING CAST({col} AS {ty})")
@@ -5688,30 +5835,25 @@ fn design_col_alter(
                     "ALTER COLUMN {col} TYPE {ty}{collate}{using}"
                 )));
             }
-            if c.not_null != b.not_null {
+            let not_null = c.not_null || identity.is_some();
+            if not_null != (b.not_null || old_identity.is_some()) {
                 out.push(alter(&format!(
                     "ALTER COLUMN {col} {}",
-                    if c.not_null { "SET NOT NULL" } else { "DROP NOT NULL" }
+                    if not_null { "SET NOT NULL" } else { "DROP NOT NULL" }
                 )));
             }
-            let dropped_early = type_changed && !b.default.trim().is_empty();
-            if !c.default.trim().is_empty() && (c.default != b.default || dropped_early) {
-                out.push(alter(&format!(
-                    "ALTER COLUMN {col} SET DEFAULT {}",
-                    c.default.trim()
-                )));
-            } else if c.default.trim().is_empty() && c.default != b.default && !dropped_early {
+            if !default.is_empty() && (default != old_default || dropped_early) {
+                out.push(alter(&format!("ALTER COLUMN {col} SET DEFAULT {default}")));
+            } else if default.is_empty() && !old_default.is_empty() && !dropped_early {
                 out.push(alter(&format!("ALTER COLUMN {col} DROP DEFAULT")));
             }
-            if c.identity != b.identity {
-                out.push(alter(&format!(
-                    "ALTER COLUMN {col} {}",
-                    if c.identity.trim().is_empty() {
-                        "DROP IDENTITY".to_string()
-                    } else {
-                        format!("SET GENERATED {}", c.identity.trim())
-                    }
-                )));
+            if let Some(mode) = identity && Some(mode) != old_identity {
+                let generation = if old_identity.is_some() {
+                    format!("SET GENERATED {mode}")
+                } else {
+                    format!("ADD GENERATED {mode} AS IDENTITY")
+                };
+                out.push(alter(&format!("ALTER COLUMN {col} {generation}")));
             }
             if c.comment != b.comment {
                 let lit = if c.comment.trim().is_empty() {
@@ -5736,7 +5878,7 @@ fn design_col_alter(
                 return Err(format!("列「{name}」的默认值 / 注释改动还没接（SQL Server）"));
             }
             let mut ty = design_full_type(c);
-            if !c.collation.trim().is_empty() {
+            if DesignFieldProperties::of(kind, c).collation && !c.collation.trim().is_empty() {
                 ty.push_str(&format!(" COLLATE {}", c.collation.trim()));
             }
             let null = if c.not_null { " NOT NULL" } else { " NULL" };
@@ -5824,7 +5966,7 @@ pub(crate) fn design_apply_statements(
             middle.push(alter(&format!(
                 "{} {}",
                 if is_sqlserver { "ADD" } else { "ADD COLUMN" },
-                design_col_sql(is_mysql, c)
+                design_col_sql(kind, c)
             )));
         }
         for b in &removed {
@@ -6518,43 +6660,44 @@ fn popup_anchor_for(ds: &DesignerState, sub: usize, col: usize, row: usize) -> (
 
 /// 单个列的行内定义片段（不带前导缩进）：CREATE TABLE 的列行与
 /// 「更改」脚本的 ADD COLUMN 共用同一份拼法。
-pub(crate) fn design_col_sql(is_mysql: bool, c: &DesignCol) -> String {
+pub(crate) fn design_col_sql(kind: mock::DbKind, c: &DesignCol) -> String {
+    let is_mysql = kind.is_mysql_flavor();
+    let properties = DesignFieldProperties::of(kind, c);
     let q = |n: &str| if is_mysql { format!("`{n}`") } else { format!("\"{n}\"") };
     let mut seg = format!("{} {}", q(c.name.trim()), design_full_type(c));
     // 列级排序规则：读回来的文本列带显式 COLLATE（如二进制比较用的
     // utf8mb4_bin），丢掉它会让重建出的表换成语句默认序，等值查询与 JOIN
     // 的语义都跟着变。json 别名自带二进制序，二进制类型不接受 COLLATE。
-    let ty = c.ty.trim().to_ascii_lowercase();
-    let collate_ok = !matches!(
-        ty.as_str(),
-        "json" | "binary" | "varbinary" | "tinyblob" | "mediumblob" | "longblob" | "blob"
-    );
     let coll = c.collation.trim();
-    if is_mysql && collate_ok && !coll.is_empty() && !coll.eq_ignore_ascii_case("default") {
+    if properties.collation && !coll.is_empty() && !coll.eq_ignore_ascii_case("default") {
         seg.push_str(&format!(" COLLATE {}", q(coll)));
     }
     if c.not_null {
         seg.push_str(" NOT NULL");
     }
-    if is_mysql && c.auto_inc {
+    if properties.auto_increment && c.auto_inc {
         seg.push_str(" AUTO_INCREMENT");
     }
-    if !is_mysql && !c.identity.is_empty() {
-        seg.push_str(&format!(" GENERATED {} AS IDENTITY", c.identity));
+    if let Some(mode) = properties.identity_mode(c) {
+        seg.push_str(&format!(" GENERATED {mode} AS IDENTITY"));
     }
     // 生成列：表达式必须跟列一起回写，否则建出来的是普通列（丢生成语义）。
     // 原厂语法要求生成子句在 COMMENT 之前，且生成列没有默认值。
-    let generated = is_mysql && !c.gen_expr.trim().is_empty();
+    let is_pg = kind == mock::DbKind::PostgreSql;
+    let generated = (is_mysql || is_pg) && !c.gen_expr.trim().is_empty();
     if generated {
         seg.push_str(&format!(
             " GENERATED ALWAYS AS ({})",
             strip_redundant_parens(&c.gen_expr)
         ));
-        if !c.gen_kind.trim().is_empty() {
-            seg.push_str(&format!(" {}", c.gen_kind.trim()));
+        let storage = c.gen_kind.trim();
+        if !storage.is_empty() {
+            seg.push_str(&format!(" {storage}"));
+        } else if is_pg {
+            seg.push_str(" STORED");
         }
     }
-    if is_mysql && !generated && !c.default.is_empty() {
+    if properties.default_allowed(c) && !c.default.trim().is_empty() {
         seg.push_str(&format!(" DEFAULT {}", c.default));
     }
     if is_mysql && !c.comment.is_empty() {
@@ -6610,7 +6753,7 @@ fn design_create_sql_at(
     let unlogged = if is_pg && options.unlogged { "UNLOGGED " } else { "" };
     let mut lines = Vec::new();
     for c in cols {
-        lines.push(format!("    {}", design_col_sql(is_mysql, c)));
+        lines.push(format!("    {}", design_col_sql(kind, c)));
     }
     let pks: Vec<String> = cols.iter().filter(|c| c.pk).map(|c| q(&c.name)).collect();
     if !pks.is_empty() {
@@ -7466,10 +7609,10 @@ fn reload_table_page(conn: &mock::Connection, t: &mut OpenTab) -> Result<(), Str
         size,
     )?;
     t.cols = page.columns;
-    t.data = page.rows.into_iter().map(std::sync::Arc::new).collect();
+    t.data = Arc::new(page.rows.into_iter().map(Arc::new).collect());
     t.baseline = t.data.clone();
-    t.row_keys = page.keys.clone();
-    t.baseline_row_keys = page.keys;
+    t.row_keys = Arc::new(page.keys);
+    t.baseline_row_keys = t.row_keys.clone();
     t.inserted.clear();
     t.undo.clear();
     t.redo.clear();
@@ -8342,19 +8485,21 @@ fn wheel_apply(
 /// 最宽的那个，再夹到 [56, 320]。拖过列宽的列以 [OpenTab::col_widths] 为准，
 /// 由 [OpenTab::col_width] 覆盖。
 fn grid_auto_col_widths(t: &OpenTab) -> Vec<f32> {
-    let order = visible_data_order(t);
-    let rows = order.len() + t.inserted.len();
+    let order = t.page.is_none().then(|| visible_data_order(t));
+    let existing = order.as_ref().map_or(t.data.len(), Vec::len);
+    let rows = existing + t.inserted.len();
     t.cols
         .iter()
         .enumerate()
         .map(|(cix, col)| {
             let mut w: f32 = est_text_w(&col.name, 12.).max(est_text_w(&col.ty, 10.5) + 12.);
             for disp in 0..rows.min(T_COL_W_SCAN) {
-                let v = if disp < order.len() {
-                    t.data.get(order[disp]).and_then(|r| r.get(cix))
+                let v = if disp < existing {
+                    let row = order.as_ref().map_or(disp, |o| o[disp]);
+                    t.data.get(row).and_then(|r| r.get(cix))
                 } else {
                     t.inserted
-                        .get(disp - order.len())
+                        .get(disp - existing)
                         .and_then(|r| r.get(cix))
                 };
                 if let Some(v) = v {
@@ -8966,6 +9111,9 @@ struct DaroApp {
     /// `&mut DaroApp`，起不了后台任务，先排在这里，帧尾和表操作一起投后台
     /// （见 [DaroApp::pump_drop_jobs]）。
     drop_jobs: Vec<DropJob>,
+    /// 函数 / 存储过程菜单确认下来的删除 / 运行任务。签名要先读目录，
+    /// 一律在帧尾投后台；确认框回调只拿得到 `&mut DaroApp`。
+    routine_ops: Vec<RoutineOp>,
     /// 对象页 Ctrl+C 复制的表：源上下文 + 表名。None = 剪贴板里没有表。
     table_clip: Option<table_copy::TableClip>,
     /// 已确认的粘贴批次（可能多张表）：帧尾和表操作一起投到后台。
@@ -9389,6 +9537,7 @@ impl DaroApp {
             table_ops: Vec::new(),
             pending_row_deletes: 0,
             drop_jobs: Vec::new(),
+            routine_ops: Vec::new(),
             table_clip: None,
             table_copies: Vec::new(),
             object_clip: None,
@@ -11724,6 +11873,190 @@ impl DaroApp {
         self.table_ops.push(job);
     }
 
+    /// 例程菜单能不能真点：演示连接 / 没接驱动的引擎不给假入口；
+    /// 删除还要求引擎可写（Snowflake / ClickHouse 只能看）。
+    fn routine_op_available(&self, act: Act, write: bool) -> bool {
+        let Act::Obj(c, _d, _s, 3, _o) = act else {
+            return false;
+        };
+        self.conns.get(c).is_some_and(|conn| {
+            backend::is_real_conn(conn)
+                && routine::supported(conn.kind)
+                && (!write || routine::writable(conn.kind))
+        })
+    }
+
+    /// 删除函数 / 存储过程：确认框先拿名字，签名与 DROP 语句在后台目录查询
+    /// 之后拼（同名重载要看参数才能删对）。
+    fn ask_routine_drop(&mut self, act: Act, cx: &mut Context<Self>) {
+        let Some((_, _, _, _, name)) = self.object_ref(act) else {
+            return;
+        };
+        let Act::Obj(c, d, s, _, _) = act else { return };
+        let dark = self.dark;
+        open_confirm(
+            cx.entity(),
+            dark,
+            "删除函数",
+            format!(
+                "确认删除函数「{name}」吗？\n该操作不可恢复，删除后依赖它的对象可能失效。"
+            ),
+            move |app| {
+                app.routine_ops
+                    .push(RoutineOp::Drop { c, d, s, name: name.clone() });
+            },
+            cx,
+        );
+    }
+
+    /// 运行函数：先把调用语句送进新查询页签，用户点「执行」看结果。
+    /// 参数用 NULL 占位并在注释里标出类型，不猜用户的实参。
+    fn queue_routine_run(&mut self, act: Act) {
+        let Act::Obj(c, d, s, _, _) = act else { return };
+        if let Some((_, _, _, _, name)) = self.object_ref(act) {
+            self.routine_ops
+                .push(RoutineOp::Run { c, d, s, name });
+        }
+    }
+
+    /// 帧尾把例程的 DROP / RUN 投后台：读目录与执行 DDL 都可能走网络。
+    fn pump_routine_ops(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let jobs = std::mem::take(&mut self.routine_ops);
+        if jobs.is_empty() {
+            return;
+        }
+        let handle = window.window_handle();
+        let entity = cx.entity().downgrade();
+        for op in jobs {
+            let (c, d, s, name) = op.coords();
+            let name = name.to_string();
+            let Some(conn) = self.conns.get(c).cloned() else { continue };
+            let db = catalog::databases(&conn)
+                .get(d)
+                .copied()
+                .unwrap_or("")
+                .to_string();
+            let schema = catalog::schemas(&conn, &db)
+                .get(s)
+                .copied()
+                .unwrap_or("")
+                .to_string();
+            let Some(tg) = backend::Target::of(&conn, &db, &schema) else {
+                continue;
+            };
+            let task = op.clone();
+            let ent = entity.clone();
+            let win = handle.clone();
+            cx.spawn(async move |_, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let info = routine::read_info(&tg, &name)?;
+                        match task {
+                            RoutineOp::Drop { .. } => {
+                                let stmt = routine::drop_sql(&tg, &info, &name);
+                                tg.execute(&stmt, 1).map(|_| RoutineOpResult::Dropped)
+                            }
+                            RoutineOp::Run { .. } => Ok(RoutineOpResult::Ran {
+                                sql: routine::run_sql(&tg, &info, &name),
+                                has_args: info.params.iter().any(|p| !p.is_blank()),
+                            }),
+                        }
+                    })
+                    .await;
+                let _ = win.update(cx, |_, window, app| {
+                    let Some(ent) = ent.upgrade() else { return };
+                    ent.update(app, |a, cx| a.routine_op_done(&op, res, window, cx));
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// 例程动作回执：失败弹一次原因；删除失效目录并上屏；运行直接下发调用
+    /// 脚本，有参函数先给一次可编辑的调用语句，确认后才执行。
+    fn routine_op_done(
+        &mut self,
+        op: &RoutineOp,
+        res: Result<RoutineOpResult, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (c, d, s, name) = op.coords();
+        let name = name.to_string();
+        match res {
+            Err(e) => {
+                open_confirm(
+                    cx.entity(),
+                    self.dark,
+                    "函数操作失败",
+                    format!("函数「{name}」操作失败：{e}"),
+                    |_| {},
+                    cx,
+                );
+            }
+            Ok(RoutineOpResult::Dropped) => {
+                if let Some(conn) = self.conns.get(c) {
+                    let db = catalog::databases(conn).get(d).copied().unwrap_or("");
+                    let schema = catalog::schemas(conn, db).get(s).copied().unwrap_or("");
+                    catalog::invalidate_objects(&conn.name, db, schema, 3);
+                }
+                self.pane_note = Some(format!("已删除函数「{name}」"));
+            }
+            Ok(RoutineOpResult::Ran { sql, has_args }) => {
+                if has_args {
+                    let main = window.window_handle();
+                    let me = cx.entity().clone();
+                    open_text_prompt(
+                        cx.entity(),
+                        self.dark,
+                        "运行函数",
+                        "调用 SQL",
+                        sql,
+                        move |app, cx, edited| {
+                            let handle = app.win.clone().unwrap_or_else(|| main.clone());
+                            let label = name.clone();
+                            let me = me.clone();
+                            let _ = cx.update_window(handle, |_, window, cx| {
+                                let _ = me.update(cx, |this, cx| {
+                                    this.run_routine_sql(edited, c, d, s, &label, window, cx);
+                                });
+                            });
+                        },
+                        cx,
+                    );
+                } else {
+                    self.run_routine_sql(sql, c, d, s, &name, window, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// 把调用脚本放进新查询页签并立即执行：库 / 模式沿用对象的上下文，
+    /// 结果与报错都走查询页原有的结果 / 消息面板，不另造一套展示。
+    fn run_routine_sql(
+        &mut self,
+        sql: String,
+        c: usize,
+        d: usize,
+        s: usize,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(qid) = self.open_sql_text_in_new_query(&sql, Some(c), window, cx) else {
+            self.pane_note = Some("没有可用的查询连接，函数未执行".to_string());
+            return;
+        };
+        if let Some(q) = Self::query_state_mut(&mut self.opened, qid) {
+            q.db = d;
+            q.schema = s;
+        }
+        self.query_run_stmts(qid, split_sql_statements(&sql), window, cx);
+        self.pane_note = Some(format!("已在查询页运行「{name}」"));
+    }
+
     /// 帧尾把排队的表操作投到后台线程（和目录加载同一个时机）。
     /// DDL 是一次网络往返，压在渲染线程上等于点一下「删除表」整个窗口卡住。
     fn pump_table_ops(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -12367,7 +12700,8 @@ impl DaroApp {
                 && t.obj == o
         });
         if existing.is_none() {
-            let data: Vec<db_types::Row> = page.rows.into_iter().map(std::sync::Arc::new).collect();
+            let data = Arc::new(page.rows.into_iter().map(Arc::new).collect::<Vec<_>>());
+            let row_keys = Arc::new(page.keys);
             let baseline = data.clone();
             self.opened.push(OpenTab {
                 conn_name: conn.name.clone(),
@@ -12394,8 +12728,8 @@ impl DaroApp {
                 data,
                 baseline,
                 cols: page.columns,
-                row_keys: page.keys.clone(),
-                baseline_row_keys: page.keys,
+                row_keys: row_keys.clone(),
+                baseline_row_keys: row_keys,
                 inserted: Vec::new(),
                 undo: Vec::new(),
                 redo: Vec::new(),
@@ -12447,7 +12781,8 @@ impl DaroApp {
         self.tool_view = None;
         let Act::Obj(c, d, s, k, o) = act else { return };
         let Some(conn) = self.conns.get(c) else { return };
-        if backend::is_read_only(conn.kind) {
+        // 只读引擎的函数 / 存储过程仍可打开看服务端原文；其它对象照旧挡住。
+        if backend::is_read_only(conn.kind) && k != 3 {
             return;
         }
         let Some(db) = catalog::databases(conn).get(d).copied() else { return };
@@ -12469,14 +12804,17 @@ impl DaroApp {
         let obj = catalog::objects(conn, db, schema, k).get(o).copied().unwrap_or_default();
         let did = self.next_did;
         self.next_did += 1;
-        // 真库的表 / 视图 / 实体化视图：先摆空模型并标「载入中」，由后台反查把真实
-        // 结构（含视图正文）填回来；演示连接与函数仍用种子数据（种子只服务演示档）。
-        let load_real = k != 3 && backend::is_real_conn(conn);
+        // 真库的表 / 视图 / 实体化视图 / 函数：先摆空模型并标「载入中」，由后台
+        // 反查把真实结构（含函数正文）填回来；演示连接仍用种子数据。
+        let load_real = backend::is_real_conn(conn) && (k != 3 || routine::supported(conn.kind));
         let mut dstate = DesignerState {
+            row_selection: None,
+            type_menu: None,
             popup: None,
             widths: Default::default(),
             resize: None,
             props_h: Default::default(),
+            field_props_scroll: ScrollHandle::new(),
             grid_scrolls: (0..11).map(|i| (i, ScrollHandle::new())).collect(),
             popup_size: None,
             cols: mock_design_cols(obj),
@@ -12550,6 +12888,9 @@ impl DaroApp {
             ret_ty: String::new(),
             baseline_ret_ty: String::new(),
             ret_edit: None,
+            routine: None,
+            routine_raw: false,
+            readonly: backend::is_read_only(conn.kind),
             matview_concurrent: false,
             baseline_matview_concurrent: false,
             matview_with_data: true,
@@ -12608,11 +12949,11 @@ impl DaroApp {
             sort: None,
             head_hover: None,
             head_menu: None,
-            data: Vec::new(),
-            baseline: Vec::new(),
+            data: Arc::default(),
+            baseline: Arc::default(),
             cols: Vec::new(),
-            row_keys: Vec::new(),
-            baseline_row_keys: Vec::new(),
+            row_keys: Arc::default(),
+            baseline_row_keys: Arc::default(),
             undo: Vec::new(),
             redo: Vec::new(),
             inserted: Vec::new(),
@@ -12706,17 +13047,82 @@ impl DaroApp {
         };
         let handle = window.window_handle();
         let entity = cx.entity().downgrade();
+        let cat = tab.cat;
         cx.spawn(async move |_, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { read_design_meta(&tg, table) })
-                .await;
-            let _ = handle.update(cx, |_, window, app| {
-                let Some(ent) = entity.upgrade() else { return };
-                ent.update(app, |a, cx| a.design_loaded(did, res, window, cx));
-            });
+            if cat == 3 {
+                // 例程反查的是服务端原文，不是表结构：信息项更少但方言分叉更多
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { routine::read_info(&tg, table) })
+                    .await;
+                let _ = handle.update(cx, |_, window, app| {
+                    let Some(ent) = entity.upgrade() else { return };
+                    ent.update(app, |a, cx| a.routine_loaded(did, res, window, cx));
+                });
+            } else {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { read_design_meta(&tg, table) })
+                    .await;
+                let _ = handle.update(cx, |_, window, app| {
+                    let Some(ent) = entity.upgrade() else { return };
+                    ent.update(app, |a, cx| a.design_loaded(did, res, window, cx));
+                });
+            }
         })
         .detach();
+    }
+
+    /// 例程反查回执：服务端原文进「定义」页并作为基线，参数 / 返回值留给
+    /// 新建页用；只读引擎同样能看，只是保存入口是关的。
+    fn routine_loaded(
+        &mut self,
+        did: u64,
+        res: Result<routine::Info, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut fail = None;
+        if let Some(ds) = self
+            .opened
+            .iter_mut()
+            .find(|t| t.did == did)
+            .and_then(|t| t.dstate.as_mut())
+        {
+            if !ds.loading {
+                return;
+            }
+            ds.loading = false;
+            match res {
+                Ok(info) => {
+                    ds.view_body = info.ddl.clone();
+                    ds.baseline_view_body = ds.view_body.clone();
+                    ds.routine = Some(info);
+                    ds.routine_raw = true;
+                    ds.params.clear();
+                    ds.baseline_params.clear();
+                    ds.ret_ty.clear();
+                    ds.baseline_ret_ty.clear();
+                    ds.note = None;
+                }
+                Err(e) => fail = Some(e),
+            }
+        }
+        if let Some(e) = fail {
+            let dark = self.dark;
+            open_confirm(cx.entity(), dark, "读取函数定义失败", e, |_| {}, cx);
+        }
+        self.spawn_design_editors(did, window, cx);
+        self.spawn_index_editors(did, window, cx);
+        self.spawn_fk_editors(did, window, cx);
+        self.spawn_unique_editors(did, window, cx);
+        self.spawn_check_editors(did, window, cx);
+        self.spawn_option_editors(did, window, cx);
+        self.spawn_exclude_editors(did, window, cx);
+        self.spawn_rule_editors(did, window, cx);
+        self.spawn_trigger_editors(did, window, cx);
+        self.ensure_view_editor(did, window, cx);
+        cx.notify();
     }
 
     /// 反查回执：把真实结构同时填进工作集与基线（打开即「无变更」），
@@ -12853,10 +13259,13 @@ impl DaroApp {
             design: true,
             did,
             dstate: Some(DesignerState {
+                row_selection: None,
+                type_menu: None,
                 popup: None,
                 widths: Default::default(),
                 resize: None,
                 props_h: Default::default(),
+                field_props_scroll: ScrollHandle::new(),
                 grid_scrolls: (0..11).map(|i| (i, ScrollHandle::new())).collect(),
                 popup_size: None,
                 cols: empty.clone(),
@@ -12930,6 +13339,9 @@ impl DaroApp {
                 ret_ty: String::new(),
                 baseline_ret_ty: String::new(),
                 ret_edit: None,
+                routine: None,
+                routine_raw: false,
+                readonly: false,
                 matview_concurrent: false,
                 baseline_matview_concurrent: false,
                 matview_with_data: true,
@@ -12957,11 +13369,11 @@ impl DaroApp {
             sort: None,
             head_hover: None,
             head_menu: None,
-            data: Vec::new(),
-            baseline: Vec::new(),
+            data: Arc::default(),
+            baseline: Arc::default(),
             cols: Vec::new(),
-            row_keys: Vec::new(),
-            baseline_row_keys: Vec::new(),
+            row_keys: Arc::default(),
+            baseline_row_keys: Arc::default(),
             undo: Vec::new(),
             redo: Vec::new(),
             inserted: Vec::new(),
@@ -13120,11 +13532,11 @@ impl DaroApp {
             sort: None,
             head_hover: None,
             head_menu: None,
-            data: Vec::new(),
-            baseline: Vec::new(),
+            data: Arc::default(),
+            baseline: Arc::default(),
             cols: Vec::new(),
-            row_keys: Vec::new(),
-            baseline_row_keys: Vec::new(),
+            row_keys: Arc::default(),
+            baseline_row_keys: Arc::default(),
             undo: Vec::new(),
             redo: Vec::new(),
             inserted: Vec::new(),
@@ -14639,11 +15051,11 @@ impl DaroApp {
             sort: None,
             head_hover: None,
             head_menu: None,
-            data: Vec::new(),
-            baseline: Vec::new(),
+            data: Arc::default(),
+            baseline: Arc::default(),
             cols: Vec::new(),
-            row_keys: Vec::new(),
-            baseline_row_keys: Vec::new(),
+            row_keys: Arc::default(),
+            baseline_row_keys: Arc::default(),
             undo: Vec::new(),
             redo: Vec::new(),
             inserted: Vec::new(),
@@ -14847,11 +15259,11 @@ impl DaroApp {
             sort: None,
             head_hover: None,
             head_menu: None,
-            data: Vec::new(),
-            baseline: Vec::new(),
+            data: Arc::default(),
+            baseline: Arc::default(),
             cols: Vec::new(),
-            row_keys: Vec::new(),
-            baseline_row_keys: Vec::new(),
+            row_keys: Arc::default(),
+            baseline_row_keys: Arc::default(),
             undo: Vec::new(),
             redo: Vec::new(),
             inserted: Vec::new(),
@@ -18658,13 +19070,39 @@ impl DaroApp {
                 cx.new(|cx| InputState::new(window, cx).placeholder(ph.to_string()));
             state.update(cx, |s, cx| s.set_value(val, window, cx));
             cx.subscribe(&state, move |this, input, ev: &InputEvent, cx| {
-                let InputEvent::Change = ev else { return };
+                match ev {
+                    InputEvent::Focus | InputEvent::Blur => {
+                        if f == 6 {
+                            this.set_design_type_menu(
+                                did, &input, matches!(ev, InputEvent::Focus), cx,
+                            );
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    InputEvent::Change => {}
+                    _ => return,
+                }
                 let Some(tab) = this.opened.iter_mut().find(|t| t.did == did) else {
                     return;
                 };
                 let Some(ds) = tab.dstate.as_mut() else { return };
                 let text = input.read(cx).value().to_string();
-                if let Some(col) = ds.cols.get_mut(r) {
+                if let Some(menu) = ds.type_menu.as_mut()
+                    && menu.editor == input.entity_id()
+                {
+                    menu.highlighted = None;
+                    menu.scroll.set_offset(Point::default());
+                }
+                let owns_editor = |edits: &[Option<Entity<InputState>>; 7]| {
+                    edits[f].as_ref().is_some_and(|edit| edit.entity_id() == input.entity_id())
+                };
+                let row = if ds.edits.get(r).is_some_and(owns_editor) {
+                    Some(r)
+                } else {
+                    ds.edits.iter().position(owns_editor)
+                };
+                if let Some(col) = row.and_then(|row| ds.cols.get_mut(row)) {
                     match f {
                         0 => col.name = text,
                         1 => col.len = text,
@@ -18803,6 +19241,7 @@ impl DaroApp {
             }
             ds.index_cur = 0;
             ds.index_edits.clear();
+            ds.row_selection = None;
             ds.note = None;
         }
         cx.notify();
@@ -18841,6 +19280,7 @@ impl DaroApp {
                 ds.index_edits.clear();
             }
             ds.index_sel = ds.index_sel.min(ds.indexes.len().saturating_sub(1));
+            ds.row_selection = None;
             ds.note = None;
         }
         // 补出来的空白种子行也要有输入框
@@ -18861,6 +19301,7 @@ impl DaroApp {
             .find(|t| t.did == did)
             .and_then(|t| t.dstate.as_mut())
         {
+            ds.row_selection = None;
             ds.index_sel = row;
             ds.index_cur = col;
             cx.notify();
@@ -18880,6 +19321,7 @@ impl DaroApp {
             .find(|t| t.did == did)
             .and_then(|t| t.dstate.as_mut())
         {
+            ds.row_selection = None;
             ds.fk_sel = row;
             ds.fk_cur = col;
             cx.notify();
@@ -18931,6 +19373,7 @@ impl DaroApp {
             .find(|t| t.did == did)
             .and_then(|t| t.dstate.as_mut())
         {
+            ds.row_selection = None;
             ds.index_sel = row;
             ds.index_cur = if unique { 4 } else { 5 };
             if let Some(idx) = ds.indexes.get_mut(row) {
@@ -19756,6 +20199,7 @@ impl DaroApp {
             return;
         };
         ds.params.push(DesignParam::default());
+        ds.row_selection = None;
         ds.note = None;
         cx.notify();
         self.spawn_param_editors(did, window, cx);
@@ -19779,6 +20223,7 @@ impl DaroApp {
             ds.param_edits.remove(row);
         }
         ds.param_sel = ds.param_sel.min(ds.params.len().saturating_sub(1));
+        ds.row_selection = None;
         ds.note = None;
         cx.notify();
     }
@@ -19863,6 +20308,7 @@ impl DaroApp {
             .find(|t| t.did == did)
             .and_then(|t| t.dstate.as_mut())
         {
+            ds.row_selection = None;
             ds.param_sel = row;
             cx.notify();
         }
@@ -19931,6 +20377,7 @@ impl DaroApp {
             .find(|t| t.did == did)
             .and_then(|t| t.dstate.as_mut())
         {
+            ds.row_selection = None;
             ds.check_sel = row;
             ds.check_cur = col;
             cx.notify();
@@ -19967,6 +20414,7 @@ impl DaroApp {
             ds.checks.push(DesignPair::default());
             ds.check_edits.clear();
             ds.check_sel = ds.checks.len() - 1;
+            ds.row_selection = None;
             ds.note = None;
         }
         cx.notify();
@@ -19998,6 +20446,7 @@ impl DaroApp {
                 ds.checks.push(DesignPair::default());
             }
             ds.check_sel = ds.check_sel.min(ds.checks.len() - 1);
+            ds.row_selection = None;
             ds.note = None;
         }
         cx.notify();
@@ -21606,26 +22055,14 @@ impl DaroApp {
                           value: &str|
          -> AnyElement {
             let current = anchor && col == cur;
+            let has_editor = handle.is_some();
             let editor = match handle {
-                Some(e) => div()
-                    .absolute()
-                    .left(px(4.))
-                    .right(px(2.))
-                    .top_0()
-                    .bottom_0()
-                    .flex()
-                    .items_center()
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&e)
-                                .id(rid(&format!("idx-input/{r}/{f}")))
-                                .h(px(18.))
-                                .appearance(false)
-                                .bordered(false)
-                                .text_size(px(12.)),
-                        ),
-                    )
-                    .into_any_element(),
+                Some(e) => DesignGridInput {
+                    state: e,
+                    id: rid(&format!("idx-input/{r}/{f}")),
+                    accent,
+                }
+                .into_any_element(),
                 None => div()
                     .absolute()
                     .left(px(6.))
@@ -21652,7 +22089,7 @@ impl DaroApp {
                 .flex_none()
                 .relative()
                 .when(anchor, |s| s.bg(selection))
-                .when(current, |s| s.bg(accent))
+                .when(current && !has_editor, |s| s.bg(accent))
                 .border_r_1()
                 .border_b_1()
                 .border_color(soft)
@@ -21721,7 +22158,8 @@ impl DaroApp {
 
         let mut rows: Vec<AnyElement> = Vec::new();
         for (r, idx) in ds.indexes.iter().enumerate() {
-            let anchor = r == sel;
+            let anchor = r == sel && ds.row_cursor_visible(DesignRowGrid::Indexes, r);
+            let row_selected = ds.row_selected(DesignRowGrid::Indexes, r);
             let edits = ds.index_edits.get(r).cloned().unwrap_or_default();
             // 字段：摘要文本，点一下弹「字段」浮层
             let summary: Vec<String> = idx
@@ -21887,17 +22325,7 @@ impl DaroApp {
                             .bg(accent),
                     )
                 })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(ds) = this
-                        .opened
-                        .iter_mut()
-                        .find(|t| t.did == did)
-                        .and_then(|t| t.dstate.as_mut())
-                    {
-                        ds.index_sel = r;
-                        cx.notify();
-                    }
-                }))
+                .cursor_pointer().on_mouse_down(MouseButton::Left, Self::design_row_gutter(cx, did, DesignRowGrid::Indexes, r))
                 .test_support()
                 .into_any_element();
             // 列序按方言分岔：MySQL 是 名称/字段/索引类型/索引方法/注释，
@@ -21905,6 +22333,8 @@ impl DaroApp {
             let mut row = h_flex()
                 .h(px(D_ROW_EXTENT))
                 .flex_none()
+                .when(row_selected, |s| s.bg(selection))
+                .on_mouse_move(Self::design_row_motion(cx, did, DesignRowGrid::Indexes, r))
                 .child(gutter)
                 .child(input_cell(cx, r, anchor, 0, edits[0].clone(), 0, "留空自动命名", &idx.name))
                 .child(fields_cell)
@@ -22405,6 +22835,7 @@ impl DaroApp {
             .find(|t| t.did == did)
             .and_then(|t| t.dstate.as_mut())
         {
+            ds.row_selection = None;
             ds.unique_sel = row;
             ds.unique_cur = col;
             cx.notify();
@@ -22421,6 +22852,7 @@ impl DaroApp {
             ds.uniques.push(DesignPair::default());
             ds.unique_edits.clear();
             ds.unique_sel = ds.uniques.len() - 1;
+            ds.row_selection = None;
             ds.note = None;
         }
         cx.notify();
@@ -22453,6 +22885,7 @@ impl DaroApp {
                 ds.uniques.push(DesignPair::default());
             }
             ds.unique_sel = ds.unique_sel.min(ds.uniques.len() - 1);
+            ds.row_selection = None;
             ds.note = None;
         }
         cx.notify();
@@ -22469,6 +22902,7 @@ impl DaroApp {
             ds.fks.push(DesignForeignKey::default());
             ds.fk_edits.clear();
             ds.fk_sel = ds.fks.len() - 1;
+            ds.row_selection = None;
             ds.note = None;
         }
         cx.notify();
@@ -22502,6 +22936,7 @@ impl DaroApp {
                 ds.fks.push(DesignForeignKey::default());
             }
             ds.fk_sel = ds.fk_sel.min(ds.fks.len() - 1);
+            ds.row_selection = None;
             ds.note = None;
         }
         cx.notify();
@@ -22672,7 +23107,8 @@ impl DaroApp {
 
         let mut rows: Vec<AnyElement> = Vec::new();
         for (r, fk) in ds.fks.iter().enumerate() {
-            let anchor = r == sel;
+            let anchor = r == sel && ds.row_cursor_visible(DesignRowGrid::ForeignKeys, r);
+            let row_selected = ds.row_selected(DesignRowGrid::ForeignKeys, r);
             let edits = ds.fk_edits.get(r).cloned().unwrap_or_default();
             let blank = design_fk_blank(fk);
 
@@ -22723,25 +23159,17 @@ impl DaroApp {
                               value: &str,
                               afford: Option<FkAfford>| -> AnyElement {
                 let current = anchor && col == cur;
+                let has_editor = handle.is_some();
                 let editor = match handle {
                     Some(e) => div()
                         .absolute()
-                        .left(px(4.))
-                        .right(px(if current && afford.is_some() { 26. } else { 2. }))
-                        .top_0()
-                        .bottom_0()
-                        .flex()
-                        .items_center()
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                Input::new(&e)
-                                    .id(rid(&format!("fk-input/{r}/{f}")))
-                                    .h(px(18.))
-                                    .appearance(false)
-                                    .bordered(false)
-                                    .text_size(px(12.)),
-                            ),
-                        )
+                        .inset_0()
+                        .when(current && afford.is_some(), |s| s.right(px(26.)))
+                        .child(DesignGridInput {
+                            state: e,
+                            id: rid(&format!("fk-input/{r}/{f}")),
+                            accent,
+                        })
                         .into_any_element(),
                     None => div()
                         .absolute()
@@ -22764,7 +23192,7 @@ impl DaroApp {
                     .h(px(D_ROW_EXTENT))
                     .flex_none()
                     .relative()
-                    .when(current, |s| s.bg(accent))
+                    .when(current && !has_editor, |s| s.bg(accent))
                     .border_r_1()
                     .border_b_1()
                     .border_color(soft)
@@ -22878,13 +23306,13 @@ impl DaroApp {
                 h_flex()
                     .h(px(D_ROW_EXTENT))
                     .flex_none()
+                    .when(row_selected, |s| s.bg(selection))
+                    .on_mouse_move(Self::design_row_motion(cx, did, DesignRowGrid::ForeignKeys, r))
                     .child({
                         let g = gutter(D_ROW_EXTENT, anchor);
                         div()
                             .id(rid(&format!("fk-gutter/{r}")))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.design_pick_fk_cell(did, r, 0, cx)
-                            }))
+                            .cursor_pointer().on_mouse_down(MouseButton::Left, Self::design_row_gutter(cx, did, DesignRowGrid::ForeignKeys, r))
                             .child(g)
                             .test_support()
                     })
@@ -23123,7 +23551,8 @@ impl DaroApp {
 
         let mut rows: Vec<AnyElement> = Vec::new();
         for (r, uk) in ds.uniques.iter().enumerate() {
-            let anchor = r == sel;
+            let anchor = r == sel && ds.row_cursor_visible(DesignRowGrid::Uniques, r);
+            let row_selected = ds.row_selected(DesignRowGrid::Uniques, r);
             let edits = ds.unique_edits.get(r).cloned().unwrap_or_default();
 
             // 浮层入口按钮（…，仅当前格显示）
@@ -23168,25 +23597,17 @@ impl DaroApp {
                               afford: bool|
              -> AnyElement {
                 let current = anchor && col == cur;
+                let has_editor = handle.is_some();
                 let editor = match handle {
                     Some(e) => div()
                         .absolute()
-                        .left(px(4.))
-                        .right(px(if current && afford { 26. } else { 2. }))
-                        .top_0()
-                        .bottom_0()
-                        .flex()
-                        .items_center()
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                Input::new(&e)
-                                    .id(rid(&format!("un-input/{r}/{f}")))
-                                    .h(px(18.))
-                                    .appearance(false)
-                                    .bordered(false)
-                                    .text_size(px(12.)),
-                            ),
-                        )
+                        .inset_0()
+                        .when(current && afford, |s| s.right(px(26.)))
+                        .child(DesignGridInput {
+                            state: e,
+                            id: rid(&format!("un-input/{r}/{f}")),
+                            accent,
+                        })
                         .into_any_element(),
                     None => div()
                         .absolute()
@@ -23212,7 +23633,7 @@ impl DaroApp {
                     .border_r_1()
                     .border_b_1()
                     .border_color(soft)
-                    .when(current, |s| s.border_2().border_color(accent))
+                    .when(current && !has_editor, |s| s.border_2().border_color(accent))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.design_pick_unique_cell(did, r, col, cx)
                     }))
@@ -23271,13 +23692,13 @@ impl DaroApp {
                 h_flex()
                     .h(px(D_ROW_EXTENT))
                     .flex_none()
+                    .when(row_selected, |s| s.bg(selection))
+                    .on_mouse_move(Self::design_row_motion(cx, did, DesignRowGrid::Uniques, r))
                     .child({
                         let g = gutter(D_ROW_EXTENT, anchor);
                         div()
                             .id(rid(&format!("un-gutter/{r}")))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.design_pick_unique_cell(did, r, 0, cx)
-                            }))
+                            .cursor_pointer().on_mouse_down(MouseButton::Left, Self::design_row_gutter(cx, did, DesignRowGrid::Uniques, r))
                             .child(g)
                             .test_support()
                     })
@@ -23558,7 +23979,8 @@ impl DaroApp {
 
         let mut rows: Vec<AnyElement> = Vec::new();
         for (r, ck) in ds.checks.iter().enumerate() {
-            let anchor = r == sel;
+            let anchor = r == sel && ds.row_cursor_visible(DesignRowGrid::Checks, r);
+            let row_selected = ds.row_selected(DesignRowGrid::Checks, r);
             let edits = ds.check_edits.get(r).cloned().unwrap_or_default();
 
             // 浮层入口按钮（…，仅当前格显示）
@@ -23603,25 +24025,17 @@ impl DaroApp {
                               afford: bool|
              -> AnyElement {
                 let current = anchor && col == cur;
+                let has_editor = handle.is_some();
                 let editor = match handle {
                     Some(e) => div()
                         .absolute()
-                        .left(px(4.))
-                        .right(px(if current && afford { 26. } else { 2. }))
-                        .top_0()
-                        .bottom_0()
-                        .flex()
-                        .items_center()
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                Input::new(&e)
-                                    .id(rid(&format!("dck-input/{r}/{f}")))
-                                    .h(px(18.))
-                                    .appearance(false)
-                                    .bordered(false)
-                                    .text_size(px(12.)),
-                            ),
-                        )
+                        .inset_0()
+                        .when(current && afford, |s| s.right(px(26.)))
+                        .child(DesignGridInput {
+                            state: e,
+                            id: rid(&format!("dck-input/{r}/{f}")),
+                            accent,
+                        })
                         .into_any_element(),
                     None => div()
                         .absolute()
@@ -23647,7 +24061,7 @@ impl DaroApp {
                     .border_r_1()
                     .border_b_1()
                     .border_color(soft)
-                    .when(current, |s| s.border_2().border_color(accent))
+                    .when(current && !has_editor, |s| s.border_2().border_color(accent))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.design_pick_check_cell(did, r, col, cx)
                     }))
@@ -23752,13 +24166,13 @@ impl DaroApp {
                 h_flex()
                     .h(px(D_ROW_EXTENT))
                     .flex_none()
+                    .when(row_selected, |s| s.bg(selection))
+                    .on_mouse_move(Self::design_row_motion(cx, did, DesignRowGrid::Checks, r))
                     .child({
                         let g = gutter(D_ROW_EXTENT, anchor);
                         div()
                             .id(rid(&format!("dck-gutter/{r}")))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.design_pick_check_cell(did, r, 0, cx)
-                            }))
+                            .cursor_pointer().on_mouse_down(MouseButton::Left, Self::design_row_gutter(cx, did, DesignRowGrid::Checks, r))
                             .child(g)
                             .test_support()
                     })
@@ -23830,6 +24244,7 @@ impl DaroApp {
                 ds.exclude_sel = ds.excludes.len() - 1;
             }
             ds.exclude_edits.clear();
+            ds.row_selection = None;
             ds.note = None;
         }
         cx.notify();
@@ -23860,6 +24275,7 @@ impl DaroApp {
                 ds.excludes.push(DesignExclude::default());
             }
             ds.exclude_sel = ds.exclude_sel.min(ds.excludes.len() - 1);
+            ds.row_selection = None;
             ds.note = None;
         }
         cx.notify();
@@ -24013,7 +24429,8 @@ impl DaroApp {
 
         let mut rows: Vec<AnyElement> = Vec::new();
         for (r, ex) in ds.excludes.iter().enumerate() {
-            let anchor = r == sel;
+            let anchor = r == sel && ds.row_cursor_visible(DesignRowGrid::Excludes, r);
+            let row_selected = ds.row_selected(DesignRowGrid::Excludes, r);
             let edits = ds.exclude_edits.get(r).cloned().unwrap_or_default();
 
             // 浮层入口按钮（…，仅当前格显示）
@@ -24058,25 +24475,17 @@ impl DaroApp {
                               afford: bool|
              -> AnyElement {
                 let current = anchor && col == cur;
+                let has_editor = handle.is_some();
                 let editor = match handle {
                     Some(e) => div()
                         .absolute()
-                        .left(px(4.))
-                        .right(px(if current && afford { 26. } else { 2. }))
-                        .top_0()
-                        .bottom_0()
-                        .flex()
-                        .items_center()
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                Input::new(&e)
-                                    .id(rid(&format!("dex-input/{r}/{f}")))
-                                    .h(px(18.))
-                                    .appearance(false)
-                                    .bordered(false)
-                                    .text_size(px(12.)),
-                            ),
-                        )
+                        .inset_0()
+                        .when(current && afford, |s| s.right(px(26.)))
+                        .child(DesignGridInput {
+                            state: e,
+                            id: rid(&format!("dex-input/{r}/{f}")),
+                            accent,
+                        })
                         .into_any_element(),
                     None => div()
                         .absolute()
@@ -24102,7 +24511,7 @@ impl DaroApp {
                     .border_r_1()
                     .border_b_1()
                     .border_color(soft)
-                    .when(current, |s| s.border_2().border_color(accent))
+                    .when(current && !has_editor, |s| s.border_2().border_color(accent))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.design_pick_exclude_cell(did, r, col, cx)
                     }))
@@ -24189,13 +24598,13 @@ impl DaroApp {
                 h_flex()
                     .h(px(D_ROW_EXTENT))
                     .flex_none()
+                    .when(row_selected, |s| s.bg(selection))
+                    .on_mouse_move(Self::design_row_motion(cx, did, DesignRowGrid::Excludes, r))
                     .child({
                         let g = gutter(D_ROW_EXTENT, anchor);
                         div()
                             .id(rid(&format!("dex-gutter/{r}")))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.design_pick_exclude_cell(did, r, 0, cx)
-                            }))
+                            .cursor_pointer().on_mouse_down(MouseButton::Left, Self::design_row_gutter(cx, did, DesignRowGrid::Excludes, r))
                             .child(g)
                             .test_support()
                     })
@@ -24339,19 +24748,12 @@ impl DaroApp {
                 .map(|(f, (_, w))| {
                     let input = ed.inputs.get(ix).and_then(|s| s.get(f)).cloned().flatten();
                     let editor = match input {
-                        Some(e) => div()
-                            .size_full()
-                            .flex()
-                            .items_center()
-                            .child(
-                                Input::new(&e)
-                                    .id(rid(&format!("excl-input/{ix}/{f}")))
-                                    .h(px(20.))
-                                    .appearance(false)
-                                    .bordered(false)
-                                    .text_size(px(12.)),
-                            )
-                            .into_any_element(),
+                        Some(e) => DesignGridInput {
+                            state: e,
+                            id: rid(&format!("excl-input/{ix}/{f}")),
+                            accent,
+                        }
+                        .into_any_element(),
                         None => div().into_any_element(),
                     };
                     div()
@@ -25275,6 +25677,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
             .find(|t| t.did == did)
             .and_then(|t| t.dstate.as_mut())
         {
+            ds.row_selection = None;
             ds.exclude_sel = row;
             ds.exclude_cur = col;
             cx.notify();
@@ -25659,6 +26062,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
             .find(|t| t.did == did)
             .and_then(|t| t.dstate.as_mut())
         {
+            ds.row_selection = None;
             ds.rule_sel = row;
             ds.rule_cur = col;
             cx.notify();
@@ -25696,6 +26100,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
             && let Some(rule) = ds.rules.get_mut(row)
         {
             rule.enabled = !rule.enabled;
+            ds.row_selection = None;
             ds.note = None;
             cx.notify();
         }
@@ -25714,6 +26119,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
             .find(|t| t.did == did)
             .and_then(|t| t.dstate.as_mut())
         {
+            ds.row_selection = None;
             ds.trig_sel = row;
             ds.trig_cur = col;
             cx.notify();
@@ -25841,6 +26247,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
             && let Some(t) = ds.triggers.get_mut(row)
         {
             t.enabled = !t.enabled;
+            ds.row_selection = None;
             ds.note = None;
             cx.notify();
         }
@@ -25935,6 +26342,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
                 ds.rules.push(DesignRule::default());
             }
             ds.rule_edits.clear();
+            ds.row_selection = None;
             ds.note = None;
         }
         cx.notify();
@@ -25961,6 +26369,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
                 ds.rules.push(DesignRule::default());
             }
             ds.rule_edits.clear();
+            ds.row_selection = None;
             ds.note = None;
         }
         self.spawn_rule_editors(did, window, cx);
@@ -26116,7 +26525,8 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
 
         let mut rows: Vec<AnyElement> = Vec::new();
         for (r, rule) in ds.rules.iter().enumerate() {
-            let anchor = r == sel;
+            let anchor = r == sel && ds.row_cursor_visible(DesignRowGrid::Rules, r);
+            let row_selected = ds.row_selected(DesignRowGrid::Rules, r);
             let edits = ds.rule_edits.get(r).cloned().unwrap_or_default();
 
             // 代替运行：整格下拉（ALSO / INSTEAD），当前态带 ▼
@@ -26226,26 +26636,14 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
                               value: &str|
              -> AnyElement {
                 let current = anchor && col == cur;
+                let has_editor = handle.is_some();
                 let editor = match handle {
-                    Some(e) => div()
-                        .absolute()
-                        .left(px(4.))
-                        .right(px(2.))
-                        .top_0()
-                        .bottom_0()
-                        .flex()
-                        .items_center()
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                Input::new(&e)
-                                    .id(rid(&format!("drule-input/{r}/{f}")))
-                                    .h(px(18.))
-                                    .appearance(false)
-                                    .bordered(false)
-                                    .text_size(px(12.)),
-                            ),
-                        )
-                        .into_any_element(),
+                    Some(e) => DesignGridInput {
+                        state: e,
+                        id: rid(&format!("drule-input/{r}/{f}")),
+                        accent,
+                    }
+                    .into_any_element(),
                     None => div()
                         .absolute()
                         .left(px(6.))
@@ -26270,7 +26668,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
                     .border_r_1()
                     .border_b_1()
                     .border_color(soft)
-                    .when(current, |s| s.border_2().border_color(accent))
+                    .when(current && !has_editor, |s| s.border_2().border_color(accent))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.design_pick_rule_cell(did, r, col, cx)
                     }))
@@ -26283,13 +26681,13 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
                 h_flex()
                     .h(px(D_ROW_EXTENT))
                     .flex_none()
+                    .when(row_selected, |s| s.bg(selection))
+                    .on_mouse_move(Self::design_row_motion(cx, did, DesignRowGrid::Rules, r))
                     .child({
                         let g = gutter(D_ROW_EXTENT, anchor);
                         div()
                             .id(rid(&format!("drule-gutter/{r}")))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.design_pick_rule_cell(did, r, 0, cx)
-                            }))
+                            .cursor_pointer().on_mouse_down(MouseButton::Left, Self::design_row_gutter(cx, did, DesignRowGrid::Rules, r))
                             .child(g)
                             .test_support()
                     })
@@ -26505,7 +26903,8 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
 
         let mut rows: Vec<AnyElement> = Vec::new();
         for (r, rule) in ds.rules.iter().enumerate() {
-            let anchor = r == sel;
+            let anchor = r == sel && ds.row_cursor_visible(DesignRowGrid::Rules, r);
+            let row_selected = ds.row_selected(DesignRowGrid::Rules, r);
             let edits = ds.rule_edits.get(r).cloned().unwrap_or_default();
 
             // 代替运行：整格下拉（ALSO / INSTEAD）
@@ -26569,26 +26968,13 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
                         value: &str|
              -> AnyElement {
                 let current = anchor && col == cur;
+                let has_editor = f.is_some() && handle.is_some();
                 let editor = match handle {
-                    Some(e) if f.is_some() => div()
-                        .absolute()
-                        .left(px(4.))
-                        .right(px(2.))
-                        .top_0()
-                        .bottom_0()
-                        .flex()
-                        .items_center()
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                Input::new(&e)
-                                    .id(rid(&format!("vrule-input/{r}/{}", f.unwrap())))
-                                    .h(px(18.))
-                                    .appearance(false)
-                                    .bordered(false)
-                                    .text_size(px(12.)),
-                            ),
-                        )
-                        .into_any_element(),
+                    Some(e) if f.is_some() => DesignGridInput {
+                        state: e,
+                        id: rid(&format!("vrule-input/{r}/{}", f.unwrap())),
+                        accent: to_hsla(p.accent),
+                    }.into_any_element(),
                     _ => div()
                         .absolute()
                         .left(px(6.))
@@ -26613,7 +26999,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
                     .border_r_1()
                     .border_b_1()
                     .border_color(soft)
-                    .when(current, |s| s.bg(cur_bg))
+                    .when(current && !has_editor, |s| s.bg(cur_bg))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.design_pick_rule_cell(did, r, col, cx)
                     }))
@@ -26626,13 +27012,13 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
                 h_flex()
                     .h(px(D_ROW_EXTENT))
                     .flex_none()
+                    .when(row_selected, |s| s.bg(selection))
+                    .on_mouse_move(Self::design_row_motion(cx, did, DesignRowGrid::Rules, r))
                     .child({
                         let g = gutter(D_ROW_EXTENT, anchor);
                         div()
                             .id(rid(&format!("vrule-gutter/{r}")))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.design_pick_rule_cell(did, r, 0, cx)
-                            }))
+                            .cursor_pointer().on_mouse_down(MouseButton::Left, Self::design_row_gutter(cx, did, DesignRowGrid::Rules, r))
                             .child(g)
                             .test_support()
                     })
@@ -27205,6 +27591,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
                 ds.triggers.push(DesignTrigger::default());
             }
             ds.trigger_edits.clear();
+            ds.row_selection = None;
             ds.note = None;
         }
         cx.notify();
@@ -27230,6 +27617,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
                 ds.triggers.push(DesignTrigger::default());
             }
             ds.trigger_edits.clear();
+            ds.row_selection = None;
             ds.note = None;
         }
         self.spawn_trigger_editors(did, window, cx);
@@ -27356,7 +27744,8 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
 
         let mut rows: Vec<AnyElement> = Vec::new();
         for (r, t) in ds.triggers.iter().enumerate() {
-            let anchor = r == sel;
+            let anchor = r == sel && ds.row_cursor_visible(DesignRowGrid::Triggers, r);
+            let row_selected = ds.row_selected(DesignRowGrid::Triggers, r);
             let edits = ds.trigger_edits.get(r).cloned().unwrap_or_default();
 
             // 给每个 / 触发：整格下拉（当前态带 ▼）
@@ -27547,26 +27936,14 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
                               value: &str|
              -> AnyElement {
                 let current = anchor && col == cur;
+                let has_editor = handle.is_some();
                 let editor = match handle {
-                    Some(e) => div()
-                        .absolute()
-                        .left(px(4.))
-                        .right(px(2.))
-                        .top_0()
-                        .bottom_0()
-                        .flex()
-                        .items_center()
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                Input::new(&e)
-                                    .id(rid(&format!("dtrg-input/{r}/{f}")))
-                                    .h(px(18.))
-                                    .appearance(false)
-                                    .bordered(false)
-                                    .text_size(px(12.)),
-                            ),
-                        )
-                        .into_any_element(),
+                    Some(e) => DesignGridInput {
+                        state: e,
+                        id: rid(&format!("dtrg-input/{r}/{f}")),
+                        accent,
+                    }
+                    .into_any_element(),
                     None => div()
                         .absolute()
                         .left(px(6.))
@@ -27591,7 +27968,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
                     .border_r_1()
                     .border_b_1()
                     .border_color(soft)
-                    .when(current, |s| s.border_2().border_color(accent))
+                    .when(current && !has_editor, |s| s.border_2().border_color(accent))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.design_pick_trig_cell(did, r, col, cx)
                     }))
@@ -27650,13 +28027,13 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
                 h_flex()
                     .h(px(D_ROW_EXTENT))
                     .flex_none()
+                    .when(row_selected, |s| s.bg(selection))
+                    .on_mouse_move(Self::design_row_motion(cx, did, DesignRowGrid::Triggers, r))
                     .child({
                         let g = gutter(D_ROW_EXTENT, anchor);
                         div()
                             .id(rid(&format!("dtrg-gutter/{r}")))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.design_pick_trig_cell(did, r, 0, cx)
-                            }))
+                            .cursor_pointer().on_mouse_down(MouseButton::Left, Self::design_row_gutter(cx, did, DesignRowGrid::Triggers, r))
                             .child(g)
                             .test_support()
                     })
@@ -27936,6 +28313,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
             let Some(ds) = tab.dstate.as_mut() else { return };
             ds.cols.push(DesignCol::default());
             ds.sel = ds.cols.len() - 1;
+            ds.row_selection = None;
             ds.note = None;
         }
         cx.notify();
@@ -27962,6 +28340,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
         ds.cols.remove(sel);
         ds.edits.remove(sel);
         ds.sel = sel.min(ds.cols.len() - 1);
+        ds.row_selection = None;
         ds.note = None;
         cx.notify();
     }
@@ -27986,6 +28365,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
         let Some(ds) = tab.dstate.as_mut() else { return };
         if let Some(c) = ds.cols.get_mut(row) {
             c.not_null = on;
+            ds.row_selection = None;
             ds.note = None;
         }
         cx.notify();
@@ -28032,6 +28412,13 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
             (tab.conn_name.clone(), tab.db, tab.schema, tab.cat, tab.obj);
         let Some(ds) = tab.dstate.as_ref() else { return };
         if ds.loading || ds.saving {
+            return;
+        }
+        if cat == 3 && ds.readonly {
+            if let Some(ds) = design_state_mut(&mut self.opened, did) {
+                ds.note = Some("该引擎按只读交付，函数定义不能写回".to_string());
+            }
+            cx.notify();
             return;
         }
         let is_new = ds.new_name.is_some() && !ds.created;
@@ -28133,7 +28520,20 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
             // 没从真库读回，这两类先不动库，把话留在工具条
             1 => design_view_apply_statements(conn.kind, &schema, &table, ds),
             2 => Err("实体化视图在真库上改定义要先删后建，这里先不下发".to_string()),
-            _ => Err("函数设计器还没从真库读回正文，先不覆盖已有函数".to_string()),
+            3 => match backend::Target::of(&conn, db, &schema) {
+                None => Err("这条连接还连不上，脚本没发出去".to_string()),
+                Some(target) => routine::apply_statements(
+                    &target,
+                    &table,
+                    ds.routine.as_ref(),
+                    ds.routine_raw,
+                    &ds.view_body,
+                    is_new || ds.created,
+                    &to_routine_params(&ds.params),
+                    &ds.ret_ty,
+                ),
+            },
+            _ => Err("这一类对象还没有下发通路".to_string()),
         };
         let stmts = match script {
             Ok(v) => v,
@@ -28346,7 +28746,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
                 });
                 Vec::new()
             }
-            _ => tab.data.clone(),
+            _ => tab.data.to_vec(),
         };
         let is_mysql = conn.map(|c| c.kind.is_mysql_flavor()).unwrap_or(true);
         table_export_dialog::open_table_export(
@@ -29178,11 +29578,11 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
                         p.total_where = where_now.clone();
                     }
                 } else {
-                    t.data = page.rows.into_iter().map(std::sync::Arc::new).collect();
+                    t.data = Arc::new(page.rows.into_iter().map(Arc::new).collect());
                     t.baseline = t.data.clone();
                     t.cols = page.columns;
-                    t.row_keys = page.keys.clone();
-                    t.baseline_row_keys = page.keys;
+                    t.row_keys = Arc::new(page.keys);
+                    t.baseline_row_keys = t.row_keys.clone();
                     // 新增行已经随写回落库，重取的一页就是新基线
                     t.inserted.clear();
                     t.undo.clear();
@@ -29760,7 +30160,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
             if cur.is_some_and(|c| *c != value) {
                 t.push_grid_undo();
                 if in_data {
-                    if let Some(arc) = t.data.get_mut(order[edit.at.0]) {
+                    if let Some(arc) = Arc::make_mut(&mut t.data).get_mut(order[edit.at.0]) {
                         let row = std::sync::Arc::make_mut(arc);
                         if let Some(cell) = row.get_mut(edit.at.1) {
                             *cell = value;
@@ -29868,9 +30268,9 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
             if disp < order.len() {
                 t.push_grid_undo();
                 let data_ix = order[disp];
-                t.data.remove(data_ix);
+                Arc::make_mut(&mut t.data).remove(data_ix);
                 if data_ix < t.row_keys.len() {
-                    t.row_keys.remove(data_ix);
+                    Arc::make_mut(&mut t.row_keys).remove(data_ix);
                 }
             } else if disp < order.len() + t.inserted.len() {
                 t.push_grid_undo();
@@ -29976,7 +30376,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
         }
         t.push_grid_undo_snapshot(before);
         if disp < order.len() {
-            if let Some(arc) = t.data.get_mut(order[disp]) {
+            if let Some(arc) = Arc::make_mut(&mut t.data).get_mut(order[disp]) {
                 let row = std::sync::Arc::make_mut(arc);
                 if let Some(cell) = row.get_mut(cix) {
                     *cell = value;
@@ -30125,6 +30525,9 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
     /// 记进对象级剪贴板，其余对象（视图 / 演示库）仍复制名字；其它页把
     /// 网格选区拼成 TSV。
     fn edit_copy(&mut self, cx: &mut Context<Self>) {
+        if self.design_copy_rows(cx) {
+            return;
+        }
         if self.active_tab == 0 {
             let acts = self.selected_object_acts();
             if !self.copy_tables(&acts, cx) {
@@ -30141,8 +30544,8 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
 
     /// Ctrl+V / 「编辑 ▸ 粘贴」的统一落点：剪贴板里是资源管理器复制的
     /// `.sql` 文件就先存成查询；否则 0 号「对象」页粘贴表，其它页走网格粘贴。
-    fn edit_paste(&mut self, cx: &mut Context<Self>) {
-        if self.paste_sql_files(cx) {
+    fn edit_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.design_paste_rows(window, cx) || self.paste_sql_files(cx) {
             return;
         }
         if self.active_tab == 0 {
@@ -30338,7 +30741,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
                 break;
             }
             if r < order.len() {
-                if let Some(arc) = t.data.get_mut(order[r]) {
+                if let Some(arc) = Arc::make_mut(&mut t.data).get_mut(order[r]) {
                     write_row(std::sync::Arc::make_mut(arc), line);
                 }
             } else if let Some(row) = t.inserted.get_mut(r - order.len()) {
@@ -31094,7 +31497,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
         }
         if let Some(t) = self.opened.get_mut(ix) {
             if !t.inserted.is_empty() {
-                t.data
+                Arc::make_mut(&mut t.data)
                     .extend(t.inserted.drain(..).map(std::sync::Arc::new));
             }
             t.baseline = t.data.clone();
@@ -31211,7 +31614,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
         t.push_grid_undo();
         for r in r0..=r1 {
             let target: Option<&mut Vec<String>> = if r < order.len() {
-                t.data.get_mut(order[r]).map(std::sync::Arc::make_mut)
+                Arc::make_mut(&mut t.data).get_mut(order[r]).map(std::sync::Arc::make_mut)
             } else {
                 t.inserted.get_mut(r - order.len())
             };
@@ -34459,6 +34862,10 @@ impl Render for DaroApp {
         cx.defer_in(window, |this, window, cx| {
             this.pump_table_ops(window, cx)
         });
+        // 函数 / 存储过程的删除与运行同帧尾投后台（签名要先查目录）
+        cx.defer_in(window, |this, window, cx| {
+            this.pump_routine_ops(window, cx)
+        });
         // issue #29：确认过的删行在帧尾直接删除并写回，不再等底部 ✓
         cx.defer_in(window, |this, _window, cx| {
             this.pump_pending_row_deletes(cx)
@@ -34519,6 +34926,7 @@ impl Render for DaroApp {
                     this.side_resize_end(cx);
                     this.q_panel_resize_end(cx);
                     this.d_prop_resize_end(cx);
+                    this.design_row_drag_end();
                 }),
             )
             .child(self.title_bar(window, cx))
@@ -37834,13 +38242,19 @@ impl DaroApp {
         // 视图页（cat != 0）：表头只有列名一行（视图没有声明类型），
         // 工具条也没有「导入」（参考界面实测，见 DETAILS.md「数据页 1:1」）
         let is_view = t.cat != 0;
-        let order = visible_data_order(t);
-        let rows = order.len() + t.inserted.len();
+        let order = t.page.is_none().then(|| visible_data_order(t));
+        let existing = order.as_ref().map_or(t.data.len(), Vec::len);
+        let rows = existing + t.inserted.len();
         let dirty = t.dirty();
         // 与基线对齐（改动格上色用）：优先按行身份，重复身份按出现顺序逐对；
         // demo / 无行标识的表退回同下标对齐。行数变了（删过行）就没有可比对象，
         // 不标改动格。
-        let base_of = grid_align_base(&t.row_keys, &t.baseline_row_keys, t.data.len(), t.baseline.len());
+        let rows_changed = !Arc::ptr_eq(&t.data, &t.baseline);
+        let same_order = Arc::ptr_eq(&t.row_keys, &t.baseline_row_keys)
+            && t.data.len() == t.baseline.len();
+        let base_of = (rows_changed && !same_order).then(|| {
+            grid_align_base(&t.row_keys, &t.baseline_row_keys, t.data.len(), t.baseline.len())
+        });
         // 多选区块（超过一格）不铺整行浅蓝：区块自身实心蓝就已经标出范围，
         // 再叠行底色会把矩形边界糊掉
         let multi_sel = t.sel.is_some_and(|s| {
@@ -38383,7 +38797,8 @@ impl DaroApp {
                 cx.listener(|this, _, _, _| this.grid_drag_end()),
             )
             .children((page_start + first_row..page_start + last_row).map(|disp| {
-                let is_new = disp >= order.len();
+                let is_new = disp >= existing;
+                let data_row = order.as_ref().filter(|_| !is_new).map_or(disp, |o| o[disp]);
                 let selected = t.cell.0 == disp;
                 // 多选时整行不铺色（当前行槽仍标蓝），行底色只服务于单选
                 let row_tint = selected && !multi_sel;
@@ -38463,33 +38878,30 @@ impl DaroApp {
                             .cell_editing
                             .as_ref()
                             .is_some_and(|e| e.at == (disp, cix));
-                        let value = if disp < order.len() {
-                            t.data
-                                .get(order[disp])
-                                .and_then(|r| r.get(cix))
-                                .cloned()
-                                .unwrap_or_default()
+                        let value = if is_new {
+                            t.inserted.get(disp - existing).and_then(|row| row.get(cix))
                         } else {
-                            t.inserted
-                                .get(disp - order.len())
-                                .and_then(|r| r.get(cix))
-                                .cloned()
-                                .unwrap_or_default()
-                        };
+                            t.data.get(data_row).and_then(|row| row.get(cix))
+                        }
+                        .map(String::as_str)
+                        .unwrap_or_default();
                         // 待新增行的空格继续显示「(N/A)」：编辑其中一格后，
                         // 其余列不该从占位提示突然变成空白
                         let na = is_new && value.is_empty();
                         // 改过的格铺淡琥珀：与基线按行身份对齐后逐格比。
                         // 新增行整体已是淡绿，不再叠琥珀
-                        let changed = !is_new
-                            && base_of
-                                .get(order[disp])
-                                .copied()
-                                .flatten()
-                                .is_some_and(|bi| {
-                                    t.baseline.get(bi).and_then(|b| b.get(cix))
-                                        != t.data.get(order[disp]).and_then(|r| r.get(cix))
-                                });
+                        let changed = !is_new && rows_changed && {
+                            let row = data_row;
+                            let base_row = if same_order {
+                                Some(row)
+                            } else {
+                                base_of.as_ref().and_then(|base| base.get(row).copied().flatten())
+                            };
+                            base_row.is_some_and(|bi| {
+                                t.baseline.get(bi).and_then(|b| b.get(cix))
+                                    != t.data.get(row).and_then(|r| r.get(cix))
+                            })
+                        };
                         div()
                             .id(rid(&format!("cell/{disp}/{cix}")))
                             .w(px(width))
@@ -38608,7 +39020,7 @@ impl DaroApp {
                                             .child(if na {
                                                 "(N/A)".to_string()
                                             } else {
-                                                cell_display(&value)
+                                                cell_display(value)
                                             }),
                                     )
                             })
@@ -39302,7 +39714,6 @@ impl DaroApp {
             to_hsla(p.selection),
         );
         let hover = to_hsla(p.hover);
-        let paper = to_hsla(0xffffff);
         // 表头「当前列」底色：和数据页同一口径（亮色往白里调，暗色往底色调）
         let head_cur = to_hsla(blend(p.accent, p.background, 0.74));
 
@@ -39855,6 +40266,8 @@ impl DaroApp {
                         if let Some(t) = this.opened.iter_mut().find(|t| t.did == did)
                             && let Some(d) = t.dstate.as_mut()
                         {
+                            d.row_selection = None;
+                            d.type_menu = None;
                             d.sub = i;
                             cx.notify();
                         }
@@ -39976,15 +40389,14 @@ impl DaroApp {
             }));
 
         // 文本格 / 勾选格 / 键格的通用包装：定宽 + 1px 网格线 + 点击选中
-        let anchor_row = sel;
-        let cell_box = move |r: usize, col: usize| {
+        let cell_box = |r: usize, col: usize| {
             div()
                 .id(rid(&format!("dcell/{r}/{col}")))
                 .w(px(fw(col)))
                 .h(px(D_ROW_EXTENT))
                 .flex_none()
                 .relative()
-                .when(r == anchor_row, |s| s.bg(selection))
+                .when(r == sel && ds.row_cursor_visible(DesignRowGrid::Fields, r), |s| s.bg(selection))
                 .border_r_1()
                 .border_b_1()
                 .border_color(soft)
@@ -39999,6 +40411,7 @@ impl DaroApp {
             if let Some(t) = this.opened.iter_mut().find(|t| t.did == did)
                 && let Some(d) = t.dstate.as_mut()
             {
+                d.row_selection = None;
                 d.sel = r;
                 d.cur = col;
                 cx.notify();
@@ -40006,69 +40419,54 @@ impl DaroApp {
         };
         let mut rows: Vec<AnyElement> = Vec::new();
         for (r, c) in ds.cols.iter().enumerate() {
-            let anchor = r == sel;
+            let anchor = r == sel && ds.row_cursor_visible(DesignRowGrid::Fields, r);
+            let row_selected = ds.row_selected(DesignRowGrid::Fields, r);
             let edits = ds.edits.get(r);
             let text_cell = |col: usize,
                              f: usize,
                              val: &str,
                              placeholder: &'static str|
              -> AnyElement {
-                let current = anchor && col == ds.cur;
                 let editor = edits.and_then(|e| e[f].clone());
-                cell_box(r, col)
-                    .when(current, |s| s.bg(accent))
+                let cell = cell_box(r, col)
                     .on_click(cx.listener(move |this, ev, window, cx| {
                         cell_pick(this, did, r, col, ev, window, cx)
-                    }))
-                    .child(match editor {
-                        Some(e) => div()
+                    }));
+                if f == 6 && let Some(input) = editor.as_ref() {
+                    return self.design_type_input(cell, tab, conn.kind, r, fw(col), input, cx)
+                        .test_support()
+                        .into_any_element();
+                }
+                cell.child(match editor {
+                    Some(e) => DesignGridInput {
+                        state: e,
+                        id: rid(&format!("dinput/{r}/{f}")),
+                        accent,
+                    }
+                    .into_any_element(),
+                    None => {
+                        let empty = val.is_empty();
+                        div()
                             .absolute()
                             .left(px(5.))
-                            .right(px(2.))
                             .top_0()
                             .bottom_0()
                             .flex()
                             .items_center()
+                            .overflow_hidden()
                             .child(
-                                div().flex_1().min_w_0().child(
-                                    Input::new(&e)
-                                        .id(rid(&format!("dinput/{r}/{f}")))
-                                        .h(px(18.))
-                                        .appearance(false)
-                                        .bordered(false)
-                                        .text_size(px(12.)),
-                                ),
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(if empty { subtle } else { fg })
+                                    .child(if empty {
+                                        placeholder.to_string()
+                                    } else {
+                                        val.to_string()
+                                    }),
                             )
-                            .into_any_element(),
-                        None => {
-                            let empty = val.is_empty();
-                            div()
-                                .absolute()
-                                .left(px(5.))
-                                .top_0()
-                                .bottom_0()
-                                .flex()
-                                .items_center()
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(if current {
-                                            paper
-                                        } else if empty {
-                                            subtle
-                                        } else {
-                                            fg
-                                        })
-                                        .child(if empty {
-                                            placeholder.to_string()
-                                        } else {
-                                            val.to_string()
-                                        }),
-                                )
-                                .into_any_element()
-                        }
-                    })
+                            .into_any_element()
+                    }
+                })
                     .test_support()
                     .into_any_element()
             };
@@ -40129,6 +40527,7 @@ impl DaroApp {
                         if let Some(t) = this.opened.iter_mut().find(|t| t.did == did)
                             && let Some(d) = t.dstate.as_mut()
                         {
+                            d.row_selection = None;
                             d.sel = r;
                         }
                         this.design_toggle_pk(did, cx);
@@ -40157,6 +40556,8 @@ impl DaroApp {
                 h_flex()
                     .h(px(D_ROW_EXTENT))
                     .flex_none()
+                    .when(row_selected, |s| s.bg(selection))
+                    .on_mouse_move(Self::design_row_motion(cx, did, DesignRowGrid::Fields, r))
                     .child(
                         div()
                             .id(rid(&format!("dgutter/{r}")))
@@ -40174,15 +40575,7 @@ impl DaroApp {
                             .border_r_1()
                             .border_b_1()
                             .border_color(border)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(t) =
-                                    this.opened.iter_mut().find(|t| t.did == did)
-                                    && let Some(d) = t.dstate.as_mut()
-                                {
-                                    d.sel = r;
-                                    cx.notify();
-                                }
-                            }))
+                            .cursor_pointer().on_mouse_down(MouseButton::Left, Self::design_row_gutter(cx, did, DesignRowGrid::Fields, r))
                             .test_support(),
                     )
                     .child(text_cell(0, 0, &c.name, "列名"))
@@ -40221,6 +40614,8 @@ impl DaroApp {
         };
         let prop_row = |label: &str, w: f32, control: AnyElement| -> AnyElement {
             h_flex()
+                .id(rid(&format!("dprop-row/{label}")))
+                .test_support()
                 .h(px(D_PROP_ROW_H))
                 .flex_none()
                 .items_center()
@@ -40239,56 +40634,64 @@ impl DaroApp {
                 .child(div().w(px(w)).flex_none().flex().child(control))
                 .into_any_element()
         };
-        // 属性面板的固有高：没拖过那条缝时按它排（行数 × 行高 + 上下留白 18，
-        // 末尾一行说明按 28 估——多留几像素宁可空着也别切到底行），并被 232 的
-        // 上限截住，与原来 max_h 的口径一致。
+        // 默认高度受 232px 限制，滚动区始终填满分隔条分配的高度。
         let mut props_native = 0.;
         let props: AnyElement = if ds.cols.is_empty() {
             div().into_any_element()
         } else {
             let c = &ds.cols[sel];
-            let editor_of = |f: usize| {
+            let properties = DesignFieldProperties::of(conn.kind, c);
+            let identity = properties.identity_mode(c);
+            let existing = (ds.new_name.is_none() || ds.created)
+                && ds.baseline.iter().any(|base| base.name.trim() == c.name.trim());
+            let default_editable = properties.default_allowed(c)
+                && !(existing && matches!(conn.kind, mock::DbKind::SQLite | mock::DbKind::SqlServer));
+            let editor_of = |f: usize, enabled: bool| {
                 ds.edits.get(sel).and_then(|e| e[f].clone()).map(|e| {
                     div()
                         .flex_1()
                         .min_w_0()
                         .flex()
                         .items_center()
+                        .when(!enabled, |s| s.opacity(0.55))
                         .child(
                             Input::new(&e)
                                 .id(rid(&format!("dprop-input/{f}")))
                                 .h(px(20.))
                                 .appearance(false)
                                 .bordered(false)
+                                .disabled(!enabled)
                                 .text_size(px(12.)),
                         )
                         .into_any_element()
                 })
             };
             let mut prows: Vec<AnyElement> = Vec::new();
-            // 默认
-            prows.push(prop_row(
-                "默认",
-                D_PROP_FIELD_W,
-                editor_of(4).unwrap_or_else(|| flat_disabled(D_PROP_FIELD_W, &c.default)),
-            ));
-            // 排序规则：两个下拉并排 200 + 204（右槽 PG 无对应语法，占位）
-            prows.push(prop_row(
-                "排序规则",
-                404.,
-                h_flex()
-                    .child(flat_disabled(200., &c.collation))
-                    .child(flat_disabled(204., ""))
-                    .into_any_element(),
-            ));
-            // 维度（数组维数，仅 PG 参与 DDL；mock 档只读展示）
-            prows.push(prop_row(
-                "维度",
-                D_PROP_FIELD_W,
-                flat_disabled(D_PROP_FIELD_W, ""),
-            ));
-            if is_mysql {
+            if properties.default_supported || !c.default.is_empty() {
+                prows.push(prop_row(
+                    "默认",
+                    D_PROP_FIELD_W,
+                    editor_of(4, default_editable)
+                        .unwrap_or_else(|| flat_disabled(D_PROP_FIELD_W, &c.default)),
+                ));
+            }
+            if properties.collation {
+                prows.push(prop_row(
+                    "排序规则",
+                    D_PROP_FIELD_W,
+                    flat_disabled(D_PROP_FIELD_W, &c.collation),
+                ));
+            }
+            if properties.array_dimensions > 0 {
+                prows.push(prop_row(
+                    "维度",
+                    D_PROP_FIELD_W,
+                    flat_disabled(D_PROP_FIELD_W, &properties.array_dimensions.to_string()),
+                ));
+            }
+            if properties.auto_increment {
                 let on = c.auto_inc;
+                let enabled = on || c.default.trim().is_empty();
                 prows.push(prop_row(
                     "自增",
                     D_PROP_FIELD_W,
@@ -40306,7 +40709,7 @@ impl DaroApp {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .cursor_pointer()
+                                .when(!enabled, |s| s.opacity(0.5))
                                 .when(on, |s| {
                                     s.child(
                                         Icon::new(ZedIcon::Check)
@@ -40314,17 +40717,21 @@ impl DaroApp {
                                             .text_color(accent),
                                     )
                                 })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(t) =
-                                        this.opened.iter_mut().find(|t| t.did == did)
-                                        && let Some(d) = t.dstate.as_mut()
-                                        && let Some(col) = d.cols.get_mut(sel)
-                                    {
-                                        col.auto_inc = !on;
-                                        d.note = None;
-                                        cx.notify();
-                                    }
-                                }))
+                                .when(enabled, |s| {
+                                    s.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(t) =
+                                            this.opened.iter_mut().find(|t| t.did == did)
+                                            && let Some(d) = t.dstate.as_mut()
+                                            && let Some(col) = d.cols.get_mut(sel)
+                                            && DesignFieldProperties::of(conn.kind, col).auto_increment
+                                            && (col.auto_inc || col.default.trim().is_empty())
+                                        {
+                                            col.auto_inc = !col.auto_inc;
+                                            d.note = None;
+                                            cx.notify();
+                                        }
+                                    }))
+                                })
                                 .test_support(),
                         )
                         .child(
@@ -40335,21 +40742,15 @@ impl DaroApp {
                         )
                         .into_any_element(),
                 ));
-            } else {
+            } else if properties.identity {
                 prows.push(prop_row(
-                    if is_pg { "虚拟类型" } else { "标识" },
+                    "标识",
                     D_PROP_FIELD_W,
-                    editor_of(5).unwrap_or_else(|| flat_disabled(D_PROP_FIELD_W, "")),
+                    editor_of(5, identity.is_some() || c.default.trim().is_empty())
+                        .unwrap_or_else(|| flat_disabled(D_PROP_FIELD_W, &c.identity)),
                 ));
-                for label in ["递增", "开始值"] {
-                    prows.push(prop_row(
-                        label,
-                        D_PROP_FIELD_W,
-                        flat_disabled(D_PROP_FIELD_W, ""),
-                    ));
-                }
-                if is_pg {
-                    for label in ["最小", "最大", "缓存"] {
+                if identity.is_some() {
+                    for label in ["递增", "开始值", "最小", "最大", "缓存"] {
                         prows.push(prop_row(
                             label,
                             D_PROP_FIELD_W,
@@ -40369,12 +40770,12 @@ impl DaroApp {
                     ));
                 }
             }
-            let hint = if is_mysql {
+            let hint = if properties.auto_increment {
                 Some("MySQL / MariaDB 自增：生成 AUTO_INCREMENT。")
-            } else if is_pg {
-                Some("PostgreSQL 虚拟类型：填 ALWAYS / BY DEFAULT 启用 IDENTITY。")
+            } else if properties.identity {
+                Some("填 ALWAYS / BY DEFAULT 启用 IDENTITY。")
             } else {
-                Some("SQL Server 标识列：生成 IDENTITY(开始值, 递增)。")
+                None
             };
             props_native =
                 (18. + D_PROP_ROW_H * prows.len() as f32 + if hint.is_some() { 28. } else { 0. })
@@ -40382,26 +40783,34 @@ impl DaroApp {
             div()
                 .id("dprops")
                 .test_support()
+                .size_full()
+                .relative()
+                .vertical_scrollbar(&ds.field_props_scroll)
                 .child(
-                    v_flex()
-                        .flex_none()
-                        .max_h(px(232.))
-                        .overflow_y_scrollbar()
-                        .pl(px(D_PROP_PAD_L))
-                        .pr(px(D_PROP_PAD_L))
-                        .pt(px(10.))
-                        .pb(px(8.))
-                        .bg(bg)
-                        .children(prows)
-                        .when_some(hint, |s, h| {
-                            s.child(
-                                div()
-                                    .pt(px(4.))
-                                    .text_size(px(12.))
-                                    .text_color(subtle)
-                                    .child(h),
-                            )
-                        }),
+                    div()
+                        .id("dprops-scroll")
+                        .test_support()
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&ds.field_props_scroll)
+                        .child(
+                            v_flex()
+                                .pl(px(D_PROP_PAD_L))
+                                .pr(px(D_PROP_PAD_L))
+                                .pt(px(10.))
+                                .pb(px(8.))
+                                .bg(bg)
+                                .children(prows)
+                                .when_some(hint, |s, h| {
+                                    s.child(
+                                        div()
+                                            .pt(px(4.))
+                                            .text_size(px(12.))
+                                            .text_color(subtle)
+                                            .child(h),
+                                    )
+                                }),
+                        ),
                 )
                 .into_any_element()
         };
@@ -40775,6 +41184,9 @@ impl DaroApp {
                 }
             }
             2 => &["定义", "高级", "注释", "SQL 预览"],
+            // 真库读回的例程只展示服务端原文：参数 / 返回值两页是给新建用的，
+            // 读回后强行拆开再拼回去只会丢方言细节（dollar-quote / PL/SQL 体）。
+            3 if ds.routine_raw => &["定义", "SQL 预览"],
             3 => &["参数", "返回值", "函数体", "SQL 预览"],
             _ => &["SQL 预览"],
         };
@@ -40814,7 +41226,10 @@ impl DaroApp {
             None
         };
         // 新建页签还没落名字，保存要能点开命名框（参考界面同款）
-        let can_save = (dirty || ds.new_name.is_some()) && invalid.is_none();
+        let can_save = (dirty || ds.new_name.is_some())
+            && invalid.is_none()
+            && !ds.readonly
+            && !ds.loading;
 
         // 工具栏按钮（参考界面视图设计器口径：图标 + 文字，同查询页工具条密度）
         let dbtn = |id: &'static str,
@@ -41012,6 +41427,7 @@ impl DaroApp {
                             if let Some(t) = this.opened.iter_mut().find(|t| t.did == did)
                                 && let Some(d) = t.dstate.as_mut()
                             {
+                                d.row_selection = None;
                                 d.sub = i;
                                 cx.notify();
                             }
@@ -41023,7 +41439,11 @@ impl DaroApp {
 
         // 内容区：按对象类型 + 子页签分派
         let content: AnyElement = match tab.cat {
-            // 函数：参数 / 返回值 / 函数体 / SQL 预览
+            // 例程：已有对象只读服务端原文；新建仍是参数 / 返回值 / 函数体
+            3 if ds.routine_raw => match ds.sub {
+                0 => self.view_body_tab(tab, cx),
+                _ => self.designer_sql_preview(tab, cx),
+            },
             3 => match ds.sub {
                 0 => self.function_params_tab(tab, cx),
                 1 => self.function_returns_tab(tab, cx),
@@ -41075,7 +41495,21 @@ impl DaroApp {
         let bg = to_hsla(p.background);
         let subtle = to_hsla(p.subtle_foreground);
         let ds = tab.dstate.as_ref().expect("设计页签必有状态");
-        match ds.view_editor.clone() {
+        // 例程读回的是服务端原文：顶上一条与 Zed 信息条同密度的说明，
+        // 说清它是函数还是过程、能不能写回，免得把整段 DDL 当成函数体。
+        let routine_note = if tab.cat == 3 && ds.routine_raw {
+            ds.routine.as_ref().map(|info| {
+                let suffix = if ds.readonly {
+                    " · 只读引擎，可复制 SQL，不能写回"
+                } else {
+                    " · 这里是服务端原文，保存按原文下发"
+                };
+                format!("{}{}", info.kind.label(), suffix)
+            })
+        } else {
+            None
+        };
+        let body = match ds.view_editor.clone() {
             Some(editor) => div()
                 .id(rid("dbody"))
                 .test_support()
@@ -41092,7 +41526,7 @@ impl DaroApp {
                         ),
                 )
                 .into_any_element(),
-            None => v_flex()
+            None => div()
                 .size_full()
                 .bg(bg)
                 .p(px(24.))
@@ -41103,7 +41537,27 @@ impl DaroApp {
                         .child("编辑器尚未就绪"),
                 )
                 .into_any_element(),
-        }
+        };
+        v_flex()
+            .size_full()
+            .bg(bg)
+            .when_some(routine_note, |s, note| {
+                s.child(
+                    div()
+                        .h(px(22.))
+                        .flex_none()
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(to_hsla(p.border))
+                        .text_size(px(12.))
+                        .text_color(subtle)
+                        .child(note),
+                )
+            })
+            .child(div().flex_1().min_h_0().child(body))
+            .into_any_element()
     }
 
     /// 视图 / 实体化视图设计器的「预览」/「解释」：跑「定义」正文的 SELECT
@@ -41204,6 +41658,7 @@ impl DaroApp {
             .find(|t| t.did == did)
             .and_then(|t| t.dstate.as_mut())
         {
+            ds.row_selection = None;
             ds.preview = Some(DesignPreview {
                 outcome,
                 log,
@@ -41242,6 +41697,7 @@ impl DaroApp {
             .and_then(|t| t.dstate.as_mut())
             && let Some(pv) = ds.preview.as_mut()
         {
+            ds.row_selection = None;
             pv.outcome.cell = (r, c);
             cx.notify();
         }
@@ -41376,6 +41832,7 @@ impl DaroApp {
         let cols = &out.columns;
         let rows = out.result.as_deref().unwrap_or(&[]);
         let cell = out.cell;
+        let ds = self.opened.iter().find(|t| t.did == did).and_then(|t| t.dstate.as_ref());
         let col_widths: Vec<f32> = cols.iter().map(|c| c.width).collect();
         let total_w = Q_ROWNO_W + col_widths.iter().sum::<f32>();
 
@@ -41469,10 +41926,12 @@ impl DaroApp {
             })
             .children((first_row..last_row).map(|rix| {
                 let row = &rows[rix];
-                let selected = cell.0 == rix;
+                let selected = ds.is_some_and(|ds| ds.row_selected(DesignRowGrid::Preview, rix))
+                    || (cell.0 == rix && ds.is_none_or(|ds| ds.row_cursor_visible(DesignRowGrid::Preview, rix)));
                 h_flex()
                     .flex_none()
                     .h(px(Q_ROW_H))
+                    .on_mouse_move(Self::design_row_motion(cx, did, DesignRowGrid::Preview, rix))
                     .when(selected, |s| s.bg(to_hsla(row_sel)))
                     .when(!selected, |s| {
                         s.when(rix % 2 == 1, |s| s.bg(to_hsla(zebra)))
@@ -41480,6 +41939,9 @@ impl DaroApp {
                     })
                     .child(
                         div()
+                            .id(rid(&format!("dp-gutter/{rix}")))
+                            .cursor_pointer().on_mouse_down(MouseButton::Left, Self::design_row_gutter(cx, did, DesignRowGrid::Preview, rix))
+                            .test_support()
                             .w(px(Q_ROWNO_W))
                             .h_full()
                             .flex_none()
@@ -41647,7 +42109,8 @@ impl DaroApp {
         // 参数行
         let mut rows: Vec<AnyElement> = Vec::new();
         for (r, prm) in ds.params.iter().enumerate() {
-            let anchor = r == ds.param_sel;
+            let anchor = r == ds.param_sel && ds.row_cursor_visible(DesignRowGrid::Parameters, r);
+            let row_selected = ds.row_selected(DesignRowGrid::Parameters, r);
             let edits = ds.param_edits.get(r);
             let vals = [
                 prm.name.clone(),
@@ -41659,6 +42122,9 @@ impl DaroApp {
             let mut cells: Vec<AnyElement> = Vec::new();
             cells.push(
                 div()
+                    .id(rid(&format!("param-gutter/{r}")))
+                    .cursor_pointer().on_mouse_down(MouseButton::Left, Self::design_row_gutter(cx, did, DesignRowGrid::Parameters, r))
+                    .test_support()
                     .w(px(D_GUTTER_W))
                     .h(px(D_ROW_EXTENT))
                     .flex_none()
@@ -41696,25 +42162,12 @@ impl DaroApp {
                             this.design_pick_param_cell(did, r, cx)
                         }))
                         .child(match editor {
-                            Some(e) => div()
-                                .absolute()
-                                .left(px(5.))
-                                .right(px(2.))
-                                .top_0()
-                                .bottom_0()
-                                .flex()
-                                .items_center()
-                                .child(
-                                    div().flex_1().min_w_0().child(
-                                        Input::new(&e)
-                                            .id(rid(&format!("pinput/{r}/{f}")))
-                                            .h(px(18.))
-                                            .appearance(false)
-                                            .bordered(false)
-                                            .text_size(px(12.)),
-                                    ),
-                                )
-                                .into_any_element(),
+                            Some(e) => DesignGridInput {
+                                state: e,
+                                id: rid(&format!("pinput/{r}/{f}")),
+                                accent,
+                            }
+                            .into_any_element(),
                             None => div()
                                 .absolute()
                                 .left(px(5.))
@@ -41772,6 +42225,8 @@ impl DaroApp {
                 h_flex()
                     .h(px(D_ROW_EXTENT))
                     .flex_none()
+                    .when(row_selected, |s| s.bg(selection))
+                    .on_mouse_move(Self::design_row_motion(cx, did, DesignRowGrid::Parameters, r))
                     .children(cells)
                     .into_any_element(),
             );
@@ -41844,6 +42299,15 @@ impl DaroApp {
             }
             mock::DbKind::SqlServer => {
                 "SQL Server：只有存储过程，返回值请用「参数」页的 OUTPUT 模式。"
+            }
+            mock::DbKind::Oracle => {
+                "Oracle：填类型生成 RETURNS / RETURN 函数；留空生成 CREATE PROCEDURE。"
+            }
+            mock::DbKind::Snowflake => {
+                "Snowflake：引擎按只读交付，这里可看服务端定义，新建语句仅供预览。"
+            }
+            mock::DbKind::ClickHouse => {
+                "ClickHouse：UDF 是表达式（AS (参数) -> 表达式），留空返回类型即可。"
             }
             _ => "当前方言暂不支持函数 / 存储过程定义。",
         };
@@ -42142,6 +42606,9 @@ impl DaroApp {
         let qualified = sql_preview::qualify(conn.kind, schema, &obj_name);
 
         let sql = match tab.cat {
+            // 从真库读回的例程用原文预览：拼装器认不出 DELIMITER / PL/SQL 块，
+            // 照原文下发才是「所见即所得」。
+            3 if ds.routine_raw => ds.view_body.clone(),
             3 => design_function_sql(
                 conn.kind,
                 schema,
@@ -44625,9 +45092,11 @@ impl DaroApp {
         let can_new = has_ctx && matches!(cat, 0 | 1 | 2 | 3 | 4) && (cat == 4 || writable);
         let can_delete = match cat {
             0 | 1 => sel.is_some_and(|act| self.table_op_available(act, table_ops::TableOp::Drop)),
+            3 => sel.is_some_and(|act| self.routine_op_available(act, true)),
             4 => saved_query.is_some(),
             _ => false,
         };
+        let can_run = cat == 3 && sel.is_some_and(|act| self.routine_op_available(act, false));
         // 导入向导只对表成立；导出向导表 / 视图 / 实体化视图都能导（导的是数据）。
         let can_import = cat == 0 && has_sel && writable;
         let can_export = matches!(cat, 0 | 1 | 2) && has_sel;
@@ -44780,15 +45249,19 @@ impl DaroApp {
                                 cx.notify();
                             }
                         } else if let Some(act) = sel {
-                            this.ask_table_op(act, table_ops::TableOp::Drop, cx);
+                            if cat == 3 {
+                                this.ask_routine_drop(act, cx);
+                            } else {
+                                this.ask_table_op(act, table_ops::TableOp::Drop, cx);
+                            }
                         }
                     }))
                 })
                 .test_support(),
             )
             .when(cat == 3, |s| {
-                // 运行函数要例程签名（函数 / 过程、参数名与类型）和执行回执面
-                // 板，两样都还没有：按既有口径先占位置灰，不放点了没反应的入口。
+                // 运行 = 读回签名 → 拼 CALL/SELECT → 新查询页签；参数用 NULL
+                // 占位并注明类型，执行仍由用户决定，不偷偷改库。
                 s.child(
                     action_item(
                         "act-run",
@@ -44796,11 +45269,18 @@ impl DaroApp {
                         0x0092ff,
                         "运行函数",
                         false,
-                        false,
+                        can_run,
                         fg,
                         hover,
                         muted,
                     )
+                    .when(can_run, |s| {
+                        s.on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(act) = sel {
+                                this.queue_routine_run(act);
+                            }
+                        }))
+                    })
                     .test_support(),
                 )
             })
@@ -47090,6 +47570,42 @@ struct TableOpJob {
     table: String,
 }
 
+/// 函数 / 存储过程的一条待办。DROP 与 CALL 都得先知道它是函数还是过程、
+/// 参数签名是什么，这一步要查目录，所以整个动作在帧尾投后台。
+#[derive(Clone, Debug)]
+enum RoutineOp {
+    Drop {
+        c: usize,
+        d: usize,
+        s: usize,
+        name: String,
+    },
+    Run {
+        c: usize,
+        d: usize,
+        s: usize,
+        name: String,
+    },
+}
+
+impl RoutineOp {
+    fn coords(&self) -> (usize, usize, usize, &str) {
+        match self {
+            RoutineOp::Drop { c, d, s, name } | RoutineOp::Run { c, d, s, name } => {
+                (*c, *d, *s, name)
+            }
+        }
+    }
+}
+
+/// 例程动作的后台回执。运行不再只把 SQL 摆出来：`sql` 是可直接下发的调用脚本，
+/// `has_args` 表示要不要先让用户把 NULL 占位换成实参。
+#[derive(Clone, Debug)]
+enum RoutineOpResult {
+    Dropped,
+    Ran { sql: String, has_args: bool },
+}
+
 /// 库 / 模式节点菜单确认下来的一条删库 / 删模式任务：菜单回调侧只有
 /// `&mut DaroApp`，先把坐标排进 [DaroApp::drop_jobs]，帧尾统一投后台。
 #[derive(Clone, Debug)]
@@ -47131,6 +47647,30 @@ fn table_ddl_item(
     let target = me.clone();
     mi(label).on_click(move |_, _, cx| {
         target.update(cx, |app, cx| app.ask_table_op(act, op, cx));
+    })
+}
+
+/// 函数对象的「删除 / 运行」：真连接且有目录通路才可点；只读引擎的运行仍
+/// 可点（SQL 查询页是真实链路），删除保持灰。
+fn routine_op_item(
+    me: &Entity<DaroApp>,
+    act: Act,
+    label: &'static str,
+    write: bool,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenuItem {
+    if !me.read(cx).routine_op_available(act, write) {
+        return todo_item(label);
+    }
+    let target = me.clone();
+    mi(label).on_click(move |_, _, cx| {
+        target.update(cx, |app, cx| {
+            if write {
+                app.ask_routine_drop(act, cx);
+            } else {
+                app.queue_routine_run(act);
+            }
+        });
     })
 }
 
@@ -48811,30 +49351,31 @@ fn uuid_v4_text() -> String {
     )
 }
 
-/// 设计器网格右键菜单：插入行 / 删除行 / 复制行。
-/// 参考界面实测口径：字段页右键有「插入行」「删除行」「复制行」三项。
+/// 字段网格的行操作与剪贴板命令。
 fn designer_context_menu(
     me: Entity<DaroApp>,
     did: u64,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
-    move |menu: PopupMenu, window, cx| {
+    move |menu: PopupMenu, _, _| {
         let me_insert = me.clone();
         let me_delete = me.clone();
-        let me_copy = me.clone();
-        let me_export_table = me.clone();
+        let me_duplicate = me.clone();
         
         menu.item(
             PopupMenuItem::new("插入行").on_click(move |_, window, cx| {
                 let me = me_insert.clone();
-                window.defer(cx, move |_window, cx| {
+                window.defer(cx, move |window, cx| {
                     me.update(cx, |this, cx| {
                         if let Some(tab) = this.opened.iter_mut().find(|t| t.did == did) {
                             if let Some(ds) = tab.dstate.as_mut() {
                                 // 在当前选中行后插入一空行
                                 let insert_at = (ds.sel + 1).min(ds.cols.len());
                                 ds.cols.insert(insert_at, DesignCol::default());
-                                ds.edits.insert(insert_at, [const { None }; 7]);
+                                ds.edits.truncate(insert_at);
                                 ds.sel = insert_at;
+                                ds.row_selection = None;
+                                ds.note = None;
+                                this.spawn_design_editors(did, window, cx);
                                 cx.notify();
                             }
                         }
@@ -48845,15 +49386,18 @@ fn designer_context_menu(
         .item(
             PopupMenuItem::new("删除行").on_click(move |_, window, cx| {
                 let me = me_delete.clone();
-                window.defer(cx, move |_window, cx| {
+                window.defer(cx, move |window, cx| {
                     me.update(cx, |this, cx| {
                         if let Some(tab) = this.opened.iter_mut().find(|t| t.did == did) {
                             if let Some(ds) = tab.dstate.as_mut() {
                                 if !ds.cols.is_empty() {
                                     let del_at = ds.sel.min(ds.cols.len() - 1);
                                     ds.cols.remove(del_at);
-                                    ds.edits.remove(del_at);
+                                    ds.edits.truncate(del_at);
                                     ds.sel = del_at.min(ds.cols.len().saturating_sub(1));
+                                    ds.row_selection = None;
+                                    ds.note = None;
+                                    this.spawn_design_editors(did, window, cx);
                                     cx.notify();
                                 }
                             }
@@ -48863,9 +49407,9 @@ fn designer_context_menu(
             }),
         )
         .item(
-            PopupMenuItem::new("复制行").on_click(move |_, window, cx| {
-                let me = me_copy.clone();
-                window.defer(cx, move |_window, cx| {
+            PopupMenuItem::new("重复行").on_click(move |_, window, cx| {
+                let me = me_duplicate.clone();
+                window.defer(cx, move |window, cx| {
                     me.update(cx, |this, cx| {
                         if let Some(tab) = this.opened.iter_mut().find(|t| t.did == did) {
                             if let Some(ds) = tab.dstate.as_mut() {
@@ -48873,9 +49417,11 @@ fn designer_context_menu(
                                     let copy_at = ds.sel.min(ds.cols.len() - 1);
                                     let copied = ds.cols[copy_at].clone();
                                     ds.cols.insert(copy_at + 1, copied);
-                                    let edits_copy = ds.edits.get(copy_at).cloned().unwrap_or([const { None }; 7]);
-                                    ds.edits.insert(copy_at + 1, edits_copy);
+                                    ds.edits.truncate(copy_at + 1);
                                     ds.sel = copy_at + 1;
+                                    ds.row_selection = None;
+                                    ds.note = None;
+                                    this.spawn_design_editors(did, window, cx);
                                     cx.notify();
                                 }
                             }
@@ -48884,6 +49430,9 @@ fn designer_context_menu(
                 });
             }),
         )
+        .separator()
+        .item(PopupMenuItem::new("复制行").action(Box::new(GridCopy)))
+        .item(PopupMenuItem::new("粘贴行").action(Box::new(GridPaste)))
     }
 }
 
@@ -49882,7 +50431,7 @@ fn obj_menu(
             .item(ent_item(&me, "数据字典..."));
     } else if k == 3 {
         // 函数：设计 / 新建走真通路（打开就是设计，工具条也不单列）；
-        // 删除要区分 DROP FUNCTION / DROP PROCEDURE，运行要参数与回执，先灰。
+        // 删除按目录里的函数 / 过程类型拼 DROP，运行把调用语句送进查询页签。
         let me_des = me.clone();
         menu = menu.item(mi("设计函数").on_click(move |_, window, cx| {
             me_des.update(cx, |app, cx| app.open_designer(act, window, cx));
@@ -49893,8 +50442,8 @@ fn obj_menu(
         }));
         menu = menu
             .item(copy_object_menu_item(&me, act, "复制函数", cx))
-            .item(todo_item("删除函数"))
-            .item(todo_item("运行函数"))
+            .item(routine_op_item(&me, act, "删除函数", true, cx))
+            .item(routine_op_item(&me, act, "运行函数", false, cx))
             .item(todo_item("设置权限"));
         menu = menu.separator();
         menu = menu
@@ -52993,6 +53542,65 @@ mod designer_tests {
         .unwrap();
     }
 
+    /// 函数菜单的删除 / 运行只投给真连接；只读引擎能运行不能删。
+    #[gpui_kit::test]
+    fn routine_actions_gate_by_connection_kind(cx: &mut TestAppContext) {
+        isolate_store("routine-actions");
+        let (_handle, app) = open_app(cx);
+        let act = Act::Obj(0, 0, NO_SCHEMA, 3, 0);
+        app.update(cx, |a, cx| {
+            assert!(
+                !a.routine_op_available(act, true),
+                "演示连接不给删除入口"
+            );
+            a.conns[0].demo = false;
+            assert!(a.routine_op_available(act, true), "真 MySQL 可以删函数");
+            assert!(a.routine_op_available(act, false), "真 MySQL 可以运行函数");
+            a.conns[0].kind = mock::DbKind::ClickHouse;
+            assert!(!a.routine_op_available(act, true), "只读引擎不能删 UDF");
+            assert!(a.routine_op_available(act, false), "只读引擎仍可用查询页运行");
+            cx.notify();
+        });
+    }
+
+    /// 运行函数不再只摆 SQL：调用语句进新查询页签并立即执行，结果面板有结果。
+    #[gpui_kit::test]
+    fn routine_run_executes_in_query_tab(cx: &mut TestAppContext) {
+        isolate_store("routine-run-exec");
+        let (handle, app) = open_app(cx);
+        cx.update_window(handle, |_, window, cx| {
+            app.update(cx, |a, cx| {
+                a.routine_op_done(
+                    &RoutineOp::Run {
+                        c: 0,
+                        d: 0,
+                        s: NO_SCHEMA,
+                        name: "f".into(),
+                    },
+                    Ok(RoutineOpResult::Ran {
+                        sql: "SELECT 1;".into(),
+                        has_args: false,
+                    }),
+                    window,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        app.update(cx, |a, _| {
+            let q = a
+                .opened
+                .last()
+                .and_then(|t| t.qstate.as_ref())
+                .expect("运行函数要开查询页签");
+            assert_eq!(q.outcomes.len(), 1, "调用语句要真的执行");
+            assert_eq!(q.outcomes[0].sql, "SELECT 1");
+            assert!(q.outcomes[0].result.is_some(), "结果集要上屏");
+            assert_eq!(a.pane_note.as_deref(), Some("已在查询页运行「f」"));
+        });
+    }
+
     /// 对象面板搜索：点 🔍 展开输入框，输入即过滤当前分类的对象；
     /// 过滤只影响显示，原始下标仍指向全量清单（双击 / 右键取名字不受影响）。
     #[gpui_kit::test]
@@ -53214,6 +53822,72 @@ mod designer_tests {
     }
 
     #[gpui_kit::test]
+    fn designer_type_dropdown_filters_and_updates_the_field(cx: &mut TestAppContext) {
+        isolate_store("design-type-dropdown");
+        let (handle, app) = open_app(cx);
+        cx.update_window(handle, |_, window, cx| {
+            app.update(cx, |a, cx| {
+                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 0, 0), window, cx);
+            });
+            window.render_frame(cx);
+            let name_cell = window.find("dcell/0/0").bounds();
+            let name_input = window.find("dinput/0/0").bounds();
+            assert!((name_cell.size.width - name_input.size.width).abs() <= px(2.));
+            assert!((name_cell.size.height - name_input.size.height).abs() <= px(2.));
+            window.click("dtype-trigger/0", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("dtype-option/0/int").is_some());
+            assert_eq!(window.find("dinput/0/6").focused(), Some(true));
+            window.input("LONGT", cx);
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("dtype-option/0/int").is_none());
+            let cell = window.find("dcell/0/1").bounds();
+            let option = window.find("dtype-option/0/longtext");
+            assert!((option.bounds().top() - cell.bottom()).abs() <= px(3.));
+            window.press("down", cx);
+            app.update(cx, |a, _| {
+                let menu = a.opened[0].dstate.as_ref().unwrap().type_menu.as_ref().unwrap();
+                assert_eq!(menu.highlighted, Some(0));
+            });
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("dinput/0/6").value(), Some("longtext"));
+            assert!(window.try_find("dtype-list/0").is_none());
+        })
+        .unwrap();
+        app.update(cx, |a, _| {
+            let ds = a.opened[0].dstate.as_ref().unwrap();
+            assert_eq!(ds.cols[0].ty, "longtext");
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            window.click("dtype-trigger/0", cx);
+            window.input("js", cx);
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("dtype-option/0/json", cx);
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("dinput/0/6").value(), Some("json"));
+        })
+        .unwrap();
+        app.update(cx, |a, _| {
+            let ds = a.opened[0].dstate.as_ref().unwrap();
+            assert_eq!(ds.cols[0].ty, "json");
+        });
+    }
+
+    #[gpui_kit::test]
     fn designer_click_type_save(cx: &mut TestAppContext) {
         isolate_store("edit");
         let (handle, app) = open_app(cx);
@@ -53315,6 +53989,10 @@ mod designer_tests {
             assert_eq!(window.find("dinput/11/0").focused(), Some(true));
             window.input("newcol", cx);
             assert_eq!(window.find("dinput/11/0").value(), Some("newcol"));
+            assert!(window.try_find("dprop/auto/11").is_none(), "varchar 不显示自增");
+            window.click("dinput/11/6", cx);
+            window.press("ctrl-a", cx);
+            window.input("int", cx);
         })
         .unwrap();
 
@@ -53804,6 +54482,137 @@ COMMIT;"),
             });
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn designer_grid_copies_field_and_index_rows_between_tabs(cx: &mut TestAppContext) {
+        isolate_store("design-row-clipboard");
+        let (handle, app) = open_app(cx);
+        cx.update(|cx| wire_global_keys(app.clone(), handle, cx));
+        let copy = if cfg!(target_os = "macos") { "cmd-c" } else { "ctrl-c" };
+        let paste = if cfg!(target_os = "macos") { "cmd-v" } else { "ctrl-v" };
+        let mut columns = vec![
+            DesignCol {
+                name: "source_id".into(),
+                not_null: true,
+                pk: true,
+                ..Default::default()
+            },
+            DesignCol { name: "ignored".into(), ..Default::default() },
+            DesignCol {
+                name: "computed".into(),
+                gen_expr: "lower(source_id)".into(),
+                gen_kind: "STORED".into(),
+                ..Default::default()
+            },
+        ];
+        let indexes = vec![
+            DesignIndex {
+                name: "first_idx".into(),
+                fields: vec![IndexField { name: "source_id".into(), ..Default::default() }],
+                ..Default::default()
+            },
+            DesignIndex {
+                name: "second_idx".into(),
+                unique: true,
+                kind: "UNIQUE".into(),
+                fields: vec![
+                    IndexField { name: "computed".into(), ..Default::default() },
+                    IndexField { name: "source_id".into(), ..Default::default() },
+                ],
+                comment: "index\ncomment".into(),
+                ..Default::default()
+            },
+        ];
+        let act = Act::Obj(0, 0, NO_SCHEMA, 0, 0);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.update(cx, |a, cx| {
+                a.open_new_designer(act, window, cx);
+                let tab = &mut a.opened[0];
+                let did = tab.did;
+                let ds = tab.dstate.as_mut().unwrap();
+                ds.cols = columns.clone();
+                ds.indexes = indexes.clone();
+                ds.edits.clear();
+                ds.index_edits.clear();
+                a.spawn_design_editors(did, window, cx);
+                a.spawn_index_editors(did, window, cx);
+            });
+            window.render_frame(cx);
+            window.drag_to("dgutter/0", "dgutter/2", cx);
+            app.update(cx, |a, _| {
+                let ds = a.opened[0].dstate.as_ref().unwrap();
+                assert!((0..3).all(|row| ds.row_selected(DesignRowGrid::Fields, row)));
+            });
+            window.click_with_modifiers(
+                "dgutter/1",
+                Modifiers { control: true, ..Default::default() },
+                cx,
+            );
+            window.press(copy, cx);
+        })
+        .unwrap();
+
+        cx.update_window(handle, |_, window, cx| {
+            app.update(cx, |a, cx| {
+                a.open_new_designer(act, window, cx);
+                let ds = a.opened[1].dstate.as_mut().unwrap();
+                ds.cols[0].name = "target_col".into();
+                ds.edits.clear();
+                a.spawn_design_editors(a.opened[1].did, window, cx);
+            });
+            window.render_frame(cx);
+            window.press(paste, cx);
+        })
+        .unwrap();
+
+        columns.remove(1);
+        cx.update_window(handle, |_, window, cx| {
+            app.update(cx, |a, cx| {
+                let ds = a.opened[1].dstate.as_ref().unwrap();
+                assert_eq!(ds.cols[0].name, "target_col");
+                assert_eq!(&ds.cols[1..], &columns);
+                assert!(ds.row_selected(DesignRowGrid::Fields, 1));
+                assert_eq!(ds.edits[2][0].as_ref().unwrap().read(cx).value(), "computed");
+            });
+            window.click("tab/1", cx);
+            window.render_frame(cx);
+            window.click("dsub/1", cx);
+            window.render_frame(cx);
+            window.click("idx-gutter/0", cx);
+            window.click_with_modifiers(
+                "idx-gutter/1",
+                Modifiers { shift: true, ..Default::default() },
+                cx,
+            );
+            window.press(copy, cx);
+        })
+        .unwrap();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.click("tab/2", cx);
+            window.render_frame(cx);
+            window.press(paste, cx);
+        })
+        .unwrap();
+        app.update(cx, |a, _| {
+            let ds = a.opened[1].dstate.as_ref().unwrap();
+            assert_eq!(&ds.cols[1..], &columns, "字段页不接收索引");
+            assert_eq!(ds.indexes, vec![DesignIndex::default()], "不能在后台修改索引页");
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.click("dsub/1", cx);
+            window.render_frame(cx);
+            window.press(paste, cx);
+        })
+        .unwrap();
+        app.update(cx, |a, _| {
+            let ds = a.opened[1].dstate.as_ref().unwrap();
+            assert_eq!(ds.indexes, indexes);
+            assert_eq!(ds.index_edits.len(), indexes.len());
+            assert_eq!(ds.baseline_indexes, vec![DesignIndex::default()]);
+        });
     }
 
     /// 索引子页：工具栏换成「添加索引 / 删除索引」，表格带行首空白槽，
@@ -55458,6 +56267,112 @@ COMMIT;"),
         .unwrap();
     }
 
+    #[gpui_kit::test]
+    fn designer_field_properties_follow_type_and_use_dragged_height(cx: &mut TestAppContext) {
+        isolate_store("field-props-by-type");
+        let (handle, app) = open_app(cx);
+        cx.update_window(handle, |_, window, cx| {
+            app.update(cx, |a, cx| {
+                a.conns[0].kind = mock::DbKind::PostgreSql;
+                a.open_new_designer(Act::Obj(0, 0, 0, 0, 0), window, cx);
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("dprop-row/排序规则").is_some());
+            assert!(window.try_find("dprop-row/标识").is_none());
+            assert!(window.try_find("dprop-row/维度").is_none());
+            window.click("dinput/0/6", cx);
+            window.press("ctrl-a", cx);
+            window.input("integer", cx);
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("dprop-row/排序规则").is_none());
+            assert!(window.try_find("dprop-row/递增").is_none());
+            window.click("dprop-input/5", cx);
+            window.input("ALWAYS", cx);
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("dprop-row/递增").is_some());
+            window.click("dprop-input/4", cx);
+            assert_ne!(window.find("dprop-input/4").focused(), Some(true));
+
+            let initial = window.find("dprops-scroll").bounds().size.height;
+            let seam = window.find("dsplit-0").bounds().center();
+            window.drag(seam, point(seam.x, seam.y - px(120.)), cx);
+            window.render_frame(cx);
+            let viewport = window.find("dprops-scroll").bounds().size.height;
+            let panel = window.find("dprops").bounds().size.height;
+            assert!((viewport - initial - px(120.)).abs() <= px(2.));
+            assert!((viewport - panel).abs() <= px(2.));
+
+            window.click("dinput/0/6", cx);
+            window.press("ctrl-a", cx);
+            window.input("text[][]", cx);
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("dprop-row/排序规则").is_some());
+            assert!(window.try_find("dprop-row/维度").is_some());
+            assert!(window.try_find("dprop-row/标识").is_none());
+            assert!(window.try_find("dprop-row/递增").is_none());
+            window.click("dprop-input/4", cx);
+            assert_eq!(window.find("dprop-input/4").focused(), Some(true));
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn designer_field_sql_uses_only_applicable_properties() {
+        use mock::DbKind::{MySql, PostgreSql, SqlServer};
+
+        let mut col = DesignCol {
+            name: "sample".into(),
+            ty: "int unsigned".into(),
+            auto_inc: true,
+            default: "42".into(),
+            collation: "utf8mb4_bin".into(),
+            len: String::new(),
+            ..Default::default()
+        };
+        assert_eq!(design_col_sql(MySql, &col), "`sample` int unsigned AUTO_INCREMENT");
+        col.ty = "varchar(32)".into();
+        col.default = "'sample'".into();
+        assert_eq!(
+            design_col_sql(MySql, &col),
+            "`sample` varchar(32) COLLATE `utf8mb4_bin` DEFAULT 'sample'"
+        );
+
+        col.ty = "int8".into();
+        col.identity = "ALWAYS".into();
+        assert_eq!(
+            design_col_sql(PostgreSql, &col),
+            "\"sample\" int8 GENERATED ALWAYS AS IDENTITY"
+        );
+        let before = col.clone();
+        col.ty = "text[][]".into();
+        col.collation = "C".into();
+        col.default = "'{}'".into();
+        let statements = design_col_alter(PostgreSql, "\"tbl\"", &col, &before).unwrap();
+        assert!(statements[0].contains("DROP IDENTITY"));
+        assert!(statements[1].contains("TYPE text[][] COLLATE \"C\""));
+        assert!(statements.last().unwrap().contains("SET DEFAULT '{}'"));
+
+        col.ty = "rowversion".into();
+        assert_eq!(design_col_sql(SqlServer, &col), "\"sample\" rowversion");
+
+        col.ty = "int8".into();
+        col.gen_expr = "source * 2".into();
+        col.gen_kind = "STORED".into();
+        assert_eq!(
+            design_col_sql(PostgreSql, &col),
+            "\"sample\" int8 GENERATED ALWAYS AS (source * 2) STORED"
+        );
+    }
+
     /// 固定结果：重新执行时冻结保留并排到最左，页签改名「固定 N」；
     /// 新结果另起「结果 1」；取消固定后回到普通顺序与编号。
     #[gpui_kit::test]
@@ -55993,12 +56908,12 @@ COMMIT;"),
             // 每两行共用同一个行身份，值原样照抄基线
             let keys: Vec<db_types::RowKey> =
                 (0..t.data.len()).map(|i| vec![format!("k{}", i / 2)]).collect();
-            t.row_keys = keys.clone();
-            t.baseline_row_keys = keys;
+            t.row_keys = Arc::new(keys);
+            t.baseline_row_keys = t.row_keys.clone();
             assert_eq!(t.grid_pending(), (0, 0, 0), "重复行身份不能拿别人的行当基线");
             let mut row = (*t.data[0]).clone();
             row[0] = "改了".to_string();
-            t.data[0] = std::sync::Arc::new(row);
+            Arc::make_mut(&mut t.data)[0] = Arc::new(row);
             assert_eq!(t.grid_pending().0, 1, "真改动仍要标出来");
         });
     }
@@ -57048,7 +57963,7 @@ COMMIT;"),
             app.update(cx, |a, _| {
                 let t = a.opened.first_mut().unwrap();
                 assert!(!t.design && !t.query, "前置：数据页签");
-                std::sync::Arc::make_mut(&mut t.data[0])[1] = "dirty".into();
+                Arc::make_mut(&mut Arc::make_mut(&mut t.data)[0])[1] = "dirty".into();
                 t.inserted.push(vec![String::new(); t.data[0].len()]);
                 assert!(t.dirty());
             });
@@ -57255,7 +58170,7 @@ COMMIT;"),
 
         // 改单元格 → ✓ 写回真库
         app.update(cx, |a, cx| {
-            std::sync::Arc::make_mut(&mut a.opened[0].data[0])[1] = "阿离改".into();
+            Arc::make_mut(&mut Arc::make_mut(&mut a.opened[0].data)[0])[1] = "阿离改".into();
             a.grid_apply(cx);
         });
         settle(cx, handle);
@@ -57608,7 +58523,7 @@ COMMIT;"),
 
         // 改一行 → ✓：UPDATE 按主键定位，成功后重新取数
         app.update(cx, |a, cx| {
-            std::sync::Arc::make_mut(&mut a.opened[0].data[0])[1] = "阿离改".into();
+            Arc::make_mut(&mut Arc::make_mut(&mut a.opened[0].data)[0])[1] = "阿离改".into();
             a.grid_apply(cx);
         });
         settle(cx, handle);
@@ -57703,7 +58618,7 @@ COMMIT;"),
             let ix = a.opened.len() - 1;
             a.active_tab = ix + 1;
             assert!(a.opened[ix].row_keys.iter().all(|k| k.is_empty()), "无主键表没有行标识");
-            std::sync::Arc::make_mut(&mut a.opened[ix].data[0])[0] = "改不动".into();
+            Arc::make_mut(&mut Arc::make_mut(&mut a.opened[ix].data)[0])[0] = "改不动".into();
             a.grid_apply(cx);
             assert_eq!(a.opened[ix].data[0][0], "改不动", "写回被拦下，工作集保持原样");
         });
@@ -57998,7 +58913,7 @@ COMMIT;"),
         });
 
         // 脏页拦住翻页（改了会被下一次取数覆盖）
-        app.update(cx, |a, _| std::sync::Arc::make_mut(&mut a.opened[0].data[0])[1] = "脏".into());
+        app.update(cx, |a, _| Arc::make_mut(&mut Arc::make_mut(&mut a.opened[0].data)[0])[1] = "脏".into());
         app.update(cx, |a, cx| a.grid_page_to(0, cx));
         app.update(cx, |a, cx| {
             assert_eq!(
@@ -65406,8 +66321,8 @@ mod grid_virtualization_tests {
                     total: Some(REMOTE_PAGE_SIZE),
                     total_where: None,
                 });
-                t.data = rows.clone();
-                t.baseline = rows;
+                t.data = Arc::new(rows);
+                t.baseline = t.data.clone();
             });
             window.render_frame(cx);
             assert!(window.try_find("cell/0/0").is_some(), "首屏行要画出来");
@@ -65452,8 +66367,8 @@ mod grid_virtualization_tests {
                         )
                     })
                     .collect();
-                a.opened[0].data = rows.clone();
-                a.opened[0].baseline = rows;
+                a.opened[0].data = Arc::new(rows);
+                a.opened[0].baseline = a.opened[0].data.clone();
             });
             window.render_frame(cx);
 
@@ -67146,13 +68061,11 @@ mod grid_hscroll_tests {
                     )
                 })
                 .collect();
-            t.data = (0..4)
-                .map(|r| {
-                    std::sync::Arc::new(
-                        (0..16).map(|c| format!("r{r}c{c}")).collect(),
-                    )
-                })
-                .collect();
+            t.data = Arc::new(
+                (0..4)
+                    .map(|r| Arc::new((0..16).map(|c| format!("r{r}c{c}")).collect()))
+                    .collect(),
+            );
             t.baseline = t.data.clone();
             t.col_order.clear();
             t.col_widths.clear();
@@ -68768,7 +69681,7 @@ mod mariadb_design_tests {
         };
         // 原厂语法：生成子句在 COMMENT 之前，且生成列不带默认值
         assert_eq!(
-            design_col_sql(true, &gen_col),
+            design_col_sql(mock::DbKind::MySql, &gen_col),
             "`gv` int GENERATED ALWAYS AS (`g` * 2) VIRTUAL COMMENT '两倍'"
         );
         let plain = DesignCol {
@@ -68778,14 +69691,14 @@ mod mariadb_design_tests {
             default: "0".into(),
             ..Default::default()
         };
-        assert_eq!(design_col_sql(true, &plain), "`g` int DEFAULT 0");
+        assert_eq!(design_col_sql(mock::DbKind::MySql, &plain), "`g` int DEFAULT 0");
         let j = DesignCol {
             name: "j".into(),
             ty: "json".into(),
             collation: "utf8mb4_bin".into(),
             ..Default::default()
         };
-        assert_eq!(design_col_sql(true, &j), "`j` json");
+        assert_eq!(design_col_sql(mock::DbKind::MySql, &j), "`j` json");
         // 显式二进制序的普通文本列要带上 COLLATE，否则重建后语义变了
         let bin = DesignCol {
             name: "code".into(),
@@ -68794,9 +69707,9 @@ mod mariadb_design_tests {
             collation: "utf8mb4_bin".into(),
             ..Default::default()
         };
-        assert_eq!(design_col_sql(true, &bin), "`code` varchar(32) COLLATE `utf8mb4_bin`");
-        // 非 MySQL 方言不认这套子句（生成列 / 注释都留在 MySQL 分支里）
-        assert_eq!(design_col_sql(false, &gen_col), "\"gv\" int");
+        assert_eq!(design_col_sql(mock::DbKind::MySql, &bin), "`code` varchar(32) COLLATE `utf8mb4_bin`");
+        // SQL Server 的计算列使用不同语法。
+        assert_eq!(design_col_sql(mock::DbKind::SqlServer, &gen_col), "\"gv\" int");
     }
 
         #[test]

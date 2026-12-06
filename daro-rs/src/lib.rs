@@ -25,6 +25,7 @@ pub mod mysql_driver;
 pub mod oracle_driver;
 pub mod pg_driver;
 pub mod redis_driver;
+pub mod routine;
 pub mod snowflake_driver;
 pub mod sqlite_driver;
 pub mod sqlserver_driver;

@@ -132,6 +132,9 @@ pub fn fetch_ddl(tg: &Target, cat: usize, name: &str) -> Option<String> {
             );
             read_scalar(tg, &sql, 0)
         }
+        // Oracle 的例程源码分散在 ALL_SOURCE 的多行里，由 routine 层拼回整段
+        // CREATE OR REPLACE，走对象复制时和其余方言同一口径。
+        (Target::Oracle { .. }, 3) => crate::routine::read_info(tg, name).ok().map(|i| i.ddl),
         // 其余引擎 / 分类没有可读取的定义（如 SQLite 上的函数、MySQL 上的实体化视图）。
         _ => None,
     }
