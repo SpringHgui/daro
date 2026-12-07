@@ -8403,6 +8403,9 @@ fn visible_col_window(
 
 /// 滚轮当方向键用：一次滚轮把激活行挪 `dir` 行（±1），视图只在激活行
 /// 要出视口时才跟着滚（`edge` = 允许离边缘几行，见 [WHEEL_EDGE]）。
+/// 滚动条拖离激活行后（激活行在视口外，滚轮方向还把它越推越远），改为
+/// 从当前视口接管：视图就地滚一行，激活行钉到新视口的对应边缘，后续
+/// 滚轮延续贴边跟滚，不会把视图跳回激活行。
 /// `offset_px` 是「已滚过多少像素」（非负，
 /// ScrollHandle 的 y 是负值，取幅度），返回 (新激活行, 新的已滚过像素)。
 /// 抽成纯函数是为了让行换算 / 边缘判定 / 越界收敛都能在 headless 里测。
@@ -8427,6 +8430,18 @@ fn wheel_active_row(
     let top_y = (off - head_h).max(0.);
     let first_vis = (top_y / row_h).floor() as usize;
     let vis_rows = ((view_h - head_h).max(row_h) / row_h).floor() as usize;
+    let last_vis = first_vis + vis_rows - 1;
+    if cur < first_vis && dir > 0 {
+        let new_first = (first_vis + 1).min(last);
+        return (
+            (new_first + vis_rows - 1).min(last),
+            head_h + new_first as f32 * row_h,
+        );
+    }
+    if cur > last_vis && dir < 0 {
+        let new_first = first_vis.saturating_sub(1);
+        return (new_first, head_h + new_first as f32 * row_h);
+    }
     let edge = edge.min(vis_rows / 2);
     let lo = first_vis + edge;
     let hi = first_vis + vis_rows.saturating_sub(1 + edge);
@@ -66295,6 +66310,35 @@ mod grid_virtualization_tests {
             (0, 0.),
             "空表不动"
         );
+    }
+
+    /// 滚动条拖离激活行后再滚轮：视图从当前位置接管继续逐行滚，
+    /// 激活行钉到新视口边缘，不能跳回激活行（原 bug：拖到中部往下滚弹回顶部）。
+    #[test]
+    fn wheel_after_dragging_scrollbar_takes_over_viewport() {
+        let (rh, view_h, head) = (T_ROW_H, 400., 39.);
+        // 激活行还在第 0 行，滚动条拖到首个可见行 100（偏移 = head + 100 行）。
+        let dragged = head + 100. * rh;
+
+        // 向下滚：视图从 100 继续滚到 101，激活行钉到新视口最后一行。
+        let (row, off) = wheel_active_row(0, 1000, 1, dragged, head, rh, view_h, WHEEL_EDGE);
+        assert_eq!(off, head + 101. * rh, "拖离后向下滚要就地接着一行: {off}");
+        assert_eq!(row, 116, "激活行跟到新视口下缘");
+        assert!(off > dragged, "绝不能跳回激活行/顶部");
+
+        // 连续再滚一格：正常贴边跟滚语义延续，仍是一行一步。
+        let (row2, off2) = wheel_active_row(row, 1000, 1, off, head, rh, view_h, WHEEL_EDGE);
+        assert_eq!(off2, head + 102. * rh, "第二格继续逐行滚: {off2}");
+        assert_eq!(row2, 117);
+
+        // 向上滚：激活行远在视口下方时同样接管，往上滚一行、钉到上缘。
+        let (row, off) = wheel_active_row(500, 1000, -1, dragged, head, rh, view_h, WHEEL_EDGE);
+        assert_eq!(off, head + 99. * rh, "拖离后向上滚要就地接着一行: {off}");
+        assert_eq!(row, 99, "激活行跟到新视口上缘");
+
+        // 滚轮方向朝激活行时（激活行在上方 + 向上滚）仍是原跟滚：跳回激活行。
+        let (row, off) = wheel_active_row(0, 1000, -1, dragged, head, rh, view_h, WHEEL_EDGE);
+        assert_eq!((row, off), (0, head), "朝激活行方向滚照常带视图过去");
     }
 
     /// 虚拟窗口：滚动偏移取幅度（ScrollHandle 的 y 是负值），窗口跟着换行。
