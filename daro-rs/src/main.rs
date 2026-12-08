@@ -8695,6 +8695,8 @@ struct QueryState {
     sum_detail: Option<(usize, SumDetailKind)>,
     /// 最近一次运行的总耗时（状态文案用）
     last_ms: u128,
+    /// 本轮执行的起点：`Some` = 正在跑，状态栏「运行时间」按它实时走表
+    run_started: Option<Instant>,
     /// 运行前的提示（如「请输入 SQL 语句」），出结果后撤
     prompt: Option<&'static str>,
     /// 正在后台跑的脚本任务（Some = 运行中，「停止」可用）
@@ -15106,6 +15108,7 @@ impl DaroApp {
                 summary_scroll: ScrollHandle::new(),
                 sum_detail: None,
                 last_ms: 0,
+                run_started: None,
                 prompt: None,
                 job: None,
                 stopping: false,
@@ -18208,6 +18211,8 @@ impl DaroApp {
         q.prompt = None;
         q.stopping = false;
         q.stopped = false;
+        // 状态栏「运行时间」从这一刻开始走表
+        q.run_started = Some(Instant::now());
         // 摘要页的起止时间 / 结果页内层页签按每轮重置
         q.started_at = Some(local_timestamp());
         q.finished_at = None;
@@ -18370,6 +18375,7 @@ impl DaroApp {
         q.prompt = None;
         q.started_at = Some(local_timestamp());
         q.finished_at = None;
+        q.run_started = Some(Instant::now());
         q.result_sub = 0;
         // 只清未固定的旧结果；已固定页签留到回执再和新结果合并
         q.outcomes.retain(|o| o.pinned);
@@ -18424,6 +18430,7 @@ impl DaroApp {
         q.prompt = Some("执行中…");
         q.started_at = Some(local_timestamp());
         q.finished_at = None;
+        q.run_started = Some(Instant::now());
         q.result_sub = 0;
         let hint = format!("执行中…（{} 条语句）\n", stmts.len());
         q.log.update(cx, |s, cx| s.set_value(hint, window, cx));
@@ -18438,6 +18445,8 @@ impl DaroApp {
         if tx.is_some() {
             self.tx_busy.insert(qid);
         }
+        // 执行中每 100ms 重绘一次：右下角「运行时间」实时走表
+        self.track_query_run(qid, window.window_handle(), cx);
 
         let win = window.window_handle();
         let entity = cx.entity().downgrade();
@@ -18466,6 +18475,41 @@ impl DaroApp {
         .detach();
     }
 
+    /// 查询执行期间每 100ms 重绘一次，让右下角状态栏的「运行时间」实时走表。
+    /// 退出条件按 qid 回查「页签还在跑」：回执落地、页签关掉、窗口关闭都会自然收手。
+    fn track_query_run(&self, qid: u64, handle: AnyWindowHandle, cx: &Context<Self>) {
+        let entity = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let entity = entity.clone();
+                let busy = handle
+                    .update(cx, move |_, _, app| {
+                        let Some(ent) = entity.upgrade() else {
+                            return false;
+                        };
+                        ent.update(app, |a, cx| {
+                            let busy = a.opened.iter().any(|t| {
+                                t.qid == qid
+                                    && t.qstate.as_ref().is_some_and(|q| q.job.is_some())
+                            });
+                            if busy {
+                                cx.notify();
+                            }
+                            busy
+                        })
+                    })
+                    .unwrap_or(false);
+                if !busy {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// 后台脚本的回执上屏：逐条转成结果页签，再补「已停止 / 已回滚」的说明。
     fn query_apply_script(
         &mut self,
@@ -18489,6 +18533,8 @@ impl DaroApp {
         }
         if let Some(e) = run.open_error {
             q.prompt = Some("执行失败");
+            q.run_started = None;
+            q.finished_at = Some(local_timestamp());
             open_confirm(cx.entity(), dark, "执行失败", e, |_| {}, cx);
             cx.notify();
             return;
@@ -18613,6 +18659,7 @@ impl DaroApp {
         q.job = None;
         q.stopping = false;
         q.last_ms = total_ms;
+        q.run_started = None;
         q.finished_at = Some(local_timestamp());
         // 固定结果：上一轮固定的页签冻结保留，按固定先后排在新结果之前
         // （参考界面「Pin Query Result」：重新执行不清空已固定页签）。
@@ -43358,6 +43405,9 @@ impl DaroApp {
 
         // ── 结果面板 ─────────────────────────────────────────
         let n_out = q.outcomes.len();
+        // 一开跑就亮面板（消息页 + 「执行中…」），不能等回执落地才出现
+        let running = q.job.is_some();
+        let show_panel = n_out > 0 || running;
         let status = Self::query_status_text(q);
         let header = h_flex()
             .id("qhead")
@@ -43384,7 +43434,7 @@ impl DaroApp {
         // 结果页签条：固定结果最左（按固定先后）→ 消息 → 摘要 → 其余结果。
         // 固定页签显示图钉 + 「固定 N」，悬停给出执行时间与 SQL（参考界面行为）。
         // 顺序与标题走 pane_tabs，和「查看 ▸ 结果」子菜单同一份口径。
-        let tabbar = if n_out > 0 {
+        let tabbar = if show_panel {
             h_flex()
                 .h(px(Q_TABBAR_H))
                 .flex_none()
@@ -43447,8 +43497,9 @@ impl DaroApp {
             div().into_any_element()
         };
 
-        // 内容区：消息日志（只读、可拖选复制）/ 摘要 / 结果页
-        let body: AnyElement = if n_out == 0 {
+        // 内容区：消息日志（只读、可拖选复制）/ 摘要 / 结果页。
+        // 执行中即使还没有结果也走消息页，让「执行中…」与进度提示立刻可见。
+        let body: AnyElement = if n_out == 0 && !running {
             div()
                 .size_full()
                 .flex()
@@ -43513,7 +43564,7 @@ impl DaroApp {
                     // 折叠外观浮层：不吃鼠标，盖在内置雪佛龙上
                     .child(q.fold_overlay.clone()),
             )
-            .when(n_out > 0, |s| {
+            .when(show_panel, |s| {
                 s.child({
                     // 可拖动的分隔条：按下记起点，拖动期间由下面那层透明捕获板
                     // 跟踪鼠标 Y，实时更新本签结果面板高度。
@@ -43853,7 +43904,14 @@ impl DaroApp {
                         q.finished_at.clone().unwrap_or_else(|| "—".to_string()),
                         fg,
                     ))
-                    .child(stat("运行时间:", query_secs_text(q.last_ms), fg)),
+                    .child(stat(
+                        "运行时间:",
+                        query_secs_text(
+                            q.run_started
+                                .map_or(q.last_ms, |t0| t0.elapsed().as_millis()),
+                        ),
+                        fg,
+                    )),
             )
             .child(div().flex_1())
             .child(
@@ -47003,6 +47061,16 @@ impl DaroApp {
             .active_table()
             .map(|t| self.table_page_status(&t))
             .unwrap_or_default();
+        // 查询页签：右下角「运行时间」= 正在跑按起点实时走表，否则上一轮总耗时。
+        // 参考界面查询窗口常显这一格（未跑过为 0.000s）。
+        let run_elapsed: Option<u128> = self
+            .active_query_id()
+            .and_then(|qid| self.opened.iter().find(|t| t.qid == qid))
+            .and_then(|t| t.qstate.as_ref())
+            .map(|q| {
+                q.run_started
+                    .map_or(q.last_ms, |t0| t0.elapsed().as_millis())
+            });
         let has_sql = designer.is_none() && !sql.is_empty();
         // 对象页复制 / 粘贴的临时说明优先于计数；查询页没有取数 SQL 那一格，
         // 同一份说明也显示在最左（粘贴 SQL 文件时人在查询页也能看到回执）。
@@ -47217,6 +47285,17 @@ impl DaroApp {
                                 ViewAct::Info,
                             )),
                     )
+                    // 查询页签的执行时长：执行中实时走表，结束后停在总耗时
+                    .when_some(run_elapsed, |s, ms| {
+                        s.child(divider_v(border)).child(
+                            div()
+                                .id("status-run")
+                                .test_support()
+                                .text_size(px(UI_TEXT_SIZE))
+                                .text_color(muted)
+                                .child(format!("运行时间: {}", query_secs_text(ms))),
+                        )
+                    })
                     // 右下角版本必须跟 Cargo 版本走，别硬编码：发版只改 Cargo.toml，
                     // 这里跟着变，否则界面版本和安装包版本对不上。
                     .child(
@@ -58775,12 +58854,26 @@ COMMIT;"),
 
         cx.update_window(handle, |_, window, cx| {
             app.update(cx, |a, cx| a.query_run(qid, false, window, cx));
+            // 执行中：结果面板与消息页立刻出现，右下角状态栏挂着「运行时间」
+            window.render_frame(cx);
+            assert!(
+                window.try_find("qhead").is_some(),
+                "回执没来前结果面板就该出现"
+            );
+            assert!(window.try_find("qsplit").is_some(), "分隔条同步出现");
+            assert!(window.try_find("qlog").is_some(), "执行中消息页立刻可看");
+            assert!(window.try_find("qtab/0").is_some(), "消息页签");
+            assert!(
+                window.try_find("status-run").is_some(),
+                "右下角状态栏要显示执行时长"
+            );
         })
         .unwrap();
         app.update(cx, |a, _| {
             let q = a.opened.last().unwrap().qstate.as_ref().unwrap();
             assert!(q.job.is_some(), "脚本交给后台线程，页签先挂上任务");
             assert_eq!(q.prompt, Some("执行中…"), "回执没来前只说实话");
+            assert!(q.run_started.is_some(), "执行中要按起点实时走表");
             assert!(q.outcomes.is_empty(), "上一轮结果不该冒充这一轮");
         });
 
@@ -58795,6 +58888,8 @@ COMMIT;"),
         app.update(cx, |a, _| {
             let q = a.opened.last().unwrap().qstate.as_ref().unwrap();
             assert!(q.job.is_none(), "回执落地即摘牌");
+            assert!(q.run_started.is_none(), "回执落地不走表了");
+            assert!(q.finished_at.is_some(), "结束时间要落下来");
             assert!(!q.stopping && q.stopped, "停止中收尾成已停止");
             assert!(q.outcomes.is_empty());
             assert_eq!(q.prompt, Some("已停止"));

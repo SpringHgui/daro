@@ -28,7 +28,9 @@
 //! 同一口径，只是换了个服务端机制）。
 //!
 //! 超时：目录类查询（库 / 表 / 列元数据）另开一条短超时连接跑，卡死的目录
-//! 查询不会占着注册表那把锁连带堵死取数；数据连接给足超时。
+//! 查询不会占着注册表那把锁连带堵死取数；数据连接**不设读超时**——用户语句
+//! （如大表上 `ALTER TABLE ... ADD INDEX`）跑几分钟是正常的，参考界面默认也
+//! 关闭读超时；卡住由「停止」发 `KILL QUERY` 收场，不靠 socket 超时误杀。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -51,8 +53,9 @@ const CONNECT_TIMEOUT_SECS: u64 = 5;
 /// 目录类查询的上限（秒）：库 / 表 / 列元数据都是服务端秒级就该回来的小查询。
 const CATALOG_TIMEOUT_SECS: u64 = 5;
 
-/// 数据连接的上限（秒）：大表翻页 / 慢查询允许跑久一点。
-const DATA_TIMEOUT_SECS: u64 = 30;
+/// 数据连接的写上限（秒）：与参考界面口径一致（读超时关闭、写超时 30s）。
+/// 只在网络半死时兜底，正常大语句不受影响。
+const DATA_WRITE_TIMEOUT_SECS: u64 = 30;
 
 /// 与 SQLite / PG 两档同一口径：真 NULL 显示成字面 `NULL`。
 const NULL_TEXT: &str = "NULL";
@@ -98,14 +101,18 @@ fn err_text(e: &mysql::Error) -> String {
 ///
 /// `OptsBuilder` 的 setter 是「取走 self、还回新 self」的形态，所以只能
 /// 一条链写完；条件项（默认库）单独接在链尾。
-fn opts_builder(p: &Params, read_timeout: Duration) -> OptsBuilder {
+fn opts_builder(
+    p: &Params,
+    read_timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
+) -> OptsBuilder {
     let b = OptsBuilder::default()
         .ip_or_hostname(Some(p.host.clone()))
         .tcp_port(p.port)
         .user(Some(p.user.clone()))
         .pass(Some(p.password.clone()))
-        .read_timeout(Some(read_timeout))
-        .write_timeout(Some(read_timeout))
+        .read_timeout(read_timeout)
+        .write_timeout(write_timeout)
         .tcp_connect_timeout(Some(Duration::from_secs(CONNECT_TIMEOUT_SECS)));
     if p.dbname.trim().is_empty() {
         b
@@ -114,15 +121,20 @@ fn opts_builder(p: &Params, read_timeout: Duration) -> OptsBuilder {
     }
 }
 
-/// 连一条数据连接（超时给足）。
+/// 连一条数据连接：读超时关闭（长语句照跑），写超时与参考界面同档。
 fn connect(p: &Params) -> Result<Conn, String> {
-    let opts = opts_builder(p, Duration::from_secs(DATA_TIMEOUT_SECS));
+    let opts = opts_builder(
+        p,
+        None,
+        Some(Duration::from_secs(DATA_WRITE_TIMEOUT_SECS)),
+    );
     Conn::new(opts).map_err(|e| err_text(&e))
 }
 
 /// 连一条目录连接（超时短）：目录查询跑在它上面，卡死了也不占注册表的锁。
 fn catalog_connect(p: &Params) -> Result<Conn, String> {
-    let opts = opts_builder(p, Duration::from_secs(CATALOG_TIMEOUT_SECS));
+    let t = Duration::from_secs(CATALOG_TIMEOUT_SECS);
+    let opts = opts_builder(p, Some(t), Some(t));
     Conn::new(opts).map_err(|e| err_text(&e))
 }
 
