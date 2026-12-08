@@ -264,7 +264,7 @@ pub fn design_change_sql(kind: DbKind, schema: &str, table: &str, ds: &DesignerS
         {
             continue;
         }
-        if let Some(stmt) = crate::design_index_sql_at(is_mysql, schema, table, idx, &ds.cols) {
+        if let Some(stmt) = crate::design_index_sql_at(kind, schema, table, idx, &ds.cols) {
             stmts.push(stmt);
         }
     }

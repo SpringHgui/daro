@@ -2355,12 +2355,16 @@ impl DesignFieldProperties {
         Self {
             collation,
             array_dimensions,
-            auto_increment: kind.is_mysql_flavor()
+            // 自增：MySQL 系 AUTO_INCREMENT；SQL Server 整数列 IDENTITY(1,1)。
+            // 都要求非生成列，且落在整型家族上（SQL Server 的 decimal 系标识列留给查询页手写）。
+            auto_increment: (kind.is_mysql_flavor() || kind == SqlServer)
                 && !generated
                 && (integer || matches!(base, "tinyint" | "mediumint" | "int1" | "int3")),
             identity: kind == PostgreSql && array_dimensions == 0 && integer && !generated,
-            default_supported: matches!(kind, MySql | MariaDb | PostgreSql | SqlServer | SQLite)
-                && !(kind == SqlServer && matches!(base, "timestamp" | "rowversion")),
+            default_supported: matches!(
+                kind,
+                MySql | MariaDb | PostgreSql | SqlServer | SQLite | Oracle
+            ) && !(kind == SqlServer && matches!(base, "timestamp" | "rowversion")),
         }
     }
 
@@ -2444,7 +2448,10 @@ impl IndexField {
 /// 一条索引里的一列在 DDL 里的写法（不含表名）。
 /// 排序 / Nulls 只在非默认时输出；运算符类别与默认值相同就不写，免得 DDL 里
 /// 全是 int8_ops / text_ops 这类噪音。MySQL 只认 ASC/DESC。
-fn index_field_sql(is_mysql: bool, f: &IndexField, ty: &str) -> String {
+fn index_field_sql(kind: mock::DbKind, f: &IndexField, ty: &str) -> String {
+    let is_mysql = kind.is_mysql_flavor();
+    let is_sqlserver = matches!(kind, mock::DbKind::SqlServer);
+    let is_oracle = matches!(kind, mock::DbKind::Oracle);
     let name = f.name.trim();
     let mut s = if is_mysql {
         format!("`{name}`")
@@ -2456,6 +2463,14 @@ fn index_field_sql(is_mysql: bool, f: &IndexField, ty: &str) -> String {
         if let Some(n) = f.sub_part_len() {
             s.push_str(&format!("({n})"));
         }
+    }
+    // SQL Server / Oracle 索引列只认排序方向：没有 opclass、NULLS FIRST/LAST，
+    // COLLATE 也不带引号（此处不生成，避免误发 PG 语法）。
+    if is_sqlserver || is_oracle {
+        if f.sort.trim().to_ascii_uppercase() == "DESC" {
+            s.push_str(" DESC");
+        }
+        return s;
     }
     if !is_mysql {
         let coll = f.collation.trim();
@@ -2642,17 +2657,16 @@ fn design_index_auto_name(is_mysql: bool, table: &str, fields: &[&IndexField]) -
 
 /// [`design_index_sql`] 的带模式版：`ON "public"."cameras"`（无模式退化为裸表名）。
 fn design_index_sql_at(
-    is_mysql: bool,
+    kind: mock::DbKind,
     schema: &str,
     table: &str,
     idx: &DesignIndex,
     cols: &[DesignCol],
 ) -> Option<String> {
-    let kind = if is_mysql {
-        mock::DbKind::MySql
-    } else {
-        mock::DbKind::PostgreSql
-    };
+    let is_mysql = kind.is_mysql_flavor();
+    // SQL Server 走下面的专用形状；其余非 MySQL 引擎（PG / SQLite）沿用通用（PG 式）拼法。
+    let is_sqlserver = matches!(kind, mock::DbKind::SqlServer);
+    let is_oracle = matches!(kind, mock::DbKind::Oracle);
     let qual = sql_preview::qualify(kind, schema, table);
     let fields: Vec<&IndexField> = idx
         .fields
@@ -2684,8 +2698,28 @@ fn design_index_sql_at(
     };
     let list: Vec<String> = fields
         .iter()
-        .map(|f| index_field_sql(is_mysql, f, ty_of(f.name.trim())))
+        .map(|f| index_field_sql(kind, f, ty_of(f.name.trim())))
         .collect();
+    // SQL Server / Oracle：CREATE [UNIQUE] INDEX "name" ON "schema"."table" (cols)[ TABLESPACE ts];
+    // ——没有 USING method / CONCURRENTLY / WITH(fillfactor…)（Oracle 也没有）；
+    // 索引注释没有 COMMENT 语法（Oracle 无 COMMENT ON INDEX，SQL Server 走无关的扩展属性），
+    // 这里都不生成。Oracle 额外支持索引级 TABLESPACE。
+    if is_sqlserver || is_oracle {
+        let unique = if idx.unique { "UNIQUE " } else { "" };
+        let mut stmt = format!(
+            "CREATE {unique}INDEX {} ON {qual} ({})",
+            q(name),
+            list.join(", ")
+        );
+        if is_oracle {
+            let ts = idx.tablespace.trim();
+            if !ts.is_empty() {
+                stmt.push_str(&format!(" TABLESPACE {ts}"));
+            }
+        }
+        stmt.push(';');
+        return Some(stmt);
+    }
     let concurrently = if !is_mysql && idx.concurrent {
         "CONCURRENTLY "
     } else {
@@ -4546,6 +4580,10 @@ struct DesignOptions {
     inherit: String,
     /// 「集群」：CLUSTER 依据的索引名
     cluster: String,
+    /// ClickHouse 建表的引擎（空 → 生成时默认 MergeTree）
+    engine: String,
+    /// ClickHouse 排序键（原样进 `ORDER BY …`；空 → 回退主键列，再无则 `tuple()`）
+    order_by: String,
 }
 
 /// 排除约束（仅 PostgreSQL 生成 DDL）：元素串形如 `room WITH =`，
@@ -6241,7 +6279,7 @@ pub(crate) fn design_apply_statements(
             return Err("索引行没填字段".into());
         }
         let Some(b) = ds.baseline_indexes.iter().find(|b| idx_name(b) == name) else {
-            let stmt = design_index_sql_at(is_mysql, schema, table, idx, &ds.cols)
+            let stmt = design_index_sql_at(kind, schema, table, idx, &ds.cols)
                 .ok_or_else(|| format!("索引「{name}」没填字段"))?;
             last.extend(split_sql_statements(&stmt));
             continue;
@@ -6267,7 +6305,7 @@ pub(crate) fn design_apply_statements(
             continue;
         }
         first.push(drop_index(&name));
-        let stmt = design_index_sql_at(is_mysql, schema, table, idx, &ds.cols)
+        let stmt = design_index_sql_at(kind, schema, table, idx, &ds.cols)
             .ok_or_else(|| format!("索引「{name}」没填字段"))?;
         last.extend(split_sql_statements(&stmt));
     }
@@ -6662,6 +6700,7 @@ fn popup_anchor_for(ds: &DesignerState, sub: usize, col: usize, row: usize) -> (
 /// 「更改」脚本的 ADD COLUMN 共用同一份拼法。
 pub(crate) fn design_col_sql(kind: mock::DbKind, c: &DesignCol) -> String {
     let is_mysql = kind.is_mysql_flavor();
+    let is_sqlserver = kind == mock::DbKind::SqlServer;
     let properties = DesignFieldProperties::of(kind, c);
     let q = |n: &str| if is_mysql { format!("`{n}`") } else { format!("\"{n}\"") };
     let mut seg = format!("{} {}", q(c.name.trim()), design_full_type(c));
@@ -6676,7 +6715,12 @@ pub(crate) fn design_col_sql(kind: mock::DbKind, c: &DesignCol) -> String {
         seg.push_str(" NOT NULL");
     }
     if properties.auto_increment && c.auto_inc {
-        seg.push_str(" AUTO_INCREMENT");
+        // MySQL / MariaDB 用 AUTO_INCREMENT；SQL Server 用 IDENTITY(种子, 增量)。
+        seg.push_str(if is_sqlserver {
+            " IDENTITY(1, 1)"
+        } else {
+            " AUTO_INCREMENT"
+        });
     }
     if let Some(mode) = properties.identity_mode(c) {
         seg.push_str(&format!(" GENERATED {mode} AS IDENTITY"));
@@ -6706,8 +6750,84 @@ pub(crate) fn design_col_sql(kind: mock::DbKind, c: &DesignCol) -> String {
     seg
 }
 
+/// ClickHouse 建表 DDL：反引号标识符，`ENGINE = …`（空默认 MergeTree），
+/// MergeTree 系补 `ORDER BY (…)`（用户填的排序键优先，否则回退主键列，都空则 `tuple()`）；
+/// 表 / 列注释走行内 `COMMENT '…'`，默认值走 `DEFAULT`。
+/// ClickHouse 没有 SQL 意义上的内联 PRIMARY KEY / 外键 / UNIQUE / CHECK，故这些子页
+/// 内容一律不进 DDL（主键只作为 ORDER BY 的回退来源）。
+fn design_create_sql_clickhouse(
+    schema: &str,
+    table: &str,
+    cols: &[DesignCol],
+    options: &DesignOptions,
+) -> String {
+    let q = |n: &str| format!("`{}`", n.replace('`', "``"));
+    let qual = if schema.trim().is_empty() {
+        q(table.trim())
+    } else {
+        format!("{}.{}", q(schema.trim()), q(table.trim()))
+    };
+    let mut lines: Vec<String> = Vec::new();
+    for c in cols {
+        let name = c.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        // ClickHouse 类型是自描述的（Decimal(10,2) / Array(String) / Nullable(T) 等参数
+        // 直接写在类型串里），不像 PG / MySQL 那样把长度另拼成 `(n)`，这里原样取 c.ty。
+        let mut seg = format!("    {} {}", q(name), c.ty.trim());
+        if !c.default.trim().is_empty() {
+            seg.push_str(&format!(" DEFAULT {}", c.default.trim()));
+        }
+        if !c.comment.trim().is_empty() {
+            seg.push_str(&format!(" COMMENT '{}'", sql_literal(c.comment.trim())));
+        }
+        lines.push(seg);
+    }
+    let engine = {
+        let e = options.engine.trim();
+        if e.is_empty() {
+            "MergeTree".to_string()
+        } else {
+            e.to_string()
+        }
+    };
+    // ORDER BY：用户显式排序键原样进括号外文本；MergeTree 系留空则按主键列回退；
+    // 非 MergeTree 引擎（Memory / Log / Set …）没有排序键，不发 ORDER BY。
+    let ob = options.order_by.trim();
+    let order = if !ob.is_empty() {
+        Some(ob.to_string())
+    } else if engine.contains("MergeTree") {
+        let pks: Vec<String> = cols
+            .iter()
+            .filter(|c| c.pk && !c.name.trim().is_empty())
+            .map(|c| q(c.name.trim()))
+            .collect();
+        Some(if pks.is_empty() {
+            "tuple()".to_string()
+        } else {
+            format!("({})", pks.join(", "))
+        })
+    } else {
+        None
+    };
+    let mut sql = format!(
+        "CREATE TABLE {qual} (\n{}\n) ENGINE = {engine}",
+        lines.join(",\n")
+    );
+    if let Some(o) = order {
+        sql.push_str(&format!(" ORDER BY {o}"));
+    }
+    if !options.comment.trim().is_empty() {
+        sql.push_str(&format!(" COMMENT '{}'", sql_literal(options.comment.trim())));
+    }
+    sql.push(';');
+    sql
+}
+
 /// 按方言生成 CREATE TABLE 预览（MySQL 反引号 + AUTO_INCREMENT + 行内 COMMENT，
-/// 其余双引号 + 尾注 COMMENT ON；PG 虚拟类型出 GENERATED ... AS IDENTITY）。
+/// 其余双引号 + 尾注 COMMENT ON；PG 虚拟类型出 GENERATED ... AS IDENTITY；
+/// SQL Server 的表 / 列注释另出 sp_addextendedproperty 语句）。
 /// 不带模式限定（历史口径，测试与旧调用点用）；界面上的预览走
 /// [`design_create_sql_at`]。
 #[allow(clippy::too_many_arguments)]
@@ -6747,6 +6867,12 @@ fn design_create_sql_at(
     let is_mysql = matches!(kind, mock::DbKind::MySql | mock::DbKind::MariaDb);
     let is_pg = matches!(kind, mock::DbKind::PostgreSql);
     let is_sqlserver = matches!(kind, mock::DbKind::SqlServer);
+    let is_oracle = matches!(kind, mock::DbKind::Oracle);
+    // ClickHouse 建表模型与 SQL 家族差得远（必须有 ENGINE、MergeTree 系要 ORDER BY、
+    // 没有内联主键 / 外键 / 唯一 / 检查约束语义），单独走一条形状，不进下面的通用拼法。
+    if matches!(kind, mock::DbKind::ClickHouse) {
+        return design_create_sql_clickhouse(schema, table, cols, options);
+    }
     let q = |n: &str| if is_mysql { format!("`{n}`") } else { format!("\"{n}\"") };
     let qual = sql_preview::qualify(kind, schema, table);
     // 「不记录」：PG 的 UNLOGGED 表（创建语句头部）
@@ -6785,7 +6911,8 @@ fn design_create_sql_at(
         }
     }
     // 表级选项：MySQL 用 COMMENT=；PG 用 WITH (fillfactor) / TABLESPACE；
-    // SQL Server 认 WITH (FILLFACTOR)（注释另走扩展属性，这里不生成）。
+    // SQL Server 认 WITH (FILLFACTOR)（表 / 列注释走 sp_addextendedproperty，见下方单独拼接）；
+    // Oracle 只有 TABLESPACE（无 WITH / FILLFACTOR / ENGINE）。
     let mut tail = String::new();
     if is_mysql {
         if !options.comment.trim().is_empty() {
@@ -6805,26 +6932,61 @@ fn design_create_sql_at(
         if !ff.is_empty() {
             tail.push_str(&format!(" WITH (FILLFACTOR = {ff})"));
         }
+    } else if is_oracle {
+        // Oracle 的表 / 表空间是存储属性：只落 TABLESPACE，填充因子一类没有对应物。
+        let ts = options.tablespace.trim();
+        if !ts.is_empty() {
+            tail.push_str(&format!(" TABLESPACE {ts}"));
+        }
     }
     let mut sql = format!("CREATE TABLE {qual} (\n{}\n){};", lines.join(",\n"), tail);
     // 参考文本（cameras 屏）的形状：CREATE TABLE 之后紧跟 ALTER TABLE … OWNER
     if is_pg && !owner.is_empty() {
         sql.push_str(&format!("\nALTER TABLE {qual}\n  OWNER TO \"{owner}\";"));
     }
-    if is_pg && !options.comment.trim().is_empty() {
+    // 表注释：PG 与 Oracle 都用 COMMENT ON TABLE … IS '…'。
+    if (is_pg || is_oracle) && !options.comment.trim().is_empty() {
         sql.push_str(&format!(
             "\nCOMMENT ON TABLE {qual} IS '{}';",
             sql_literal(options.comment.trim())
         ));
     }
-    if !is_mysql && is_pg {
+    // 列注释：PG 与 Oracle 同语法（MySQL 走行内 COMMENT，SQL Server 走扩展属性）。
+    if !is_mysql && (is_pg || is_oracle) {
         for c in cols.iter().filter(|c| !c.comment.is_empty()) {
             sql.push_str(&format!("\nCOMMENT ON COLUMN {qual}.{} IS '{}';", q(&c.name), c.comment));
         }
     }
+    // SQL Server 注释没有 COMMENT 语法，走扩展属性 `sp_addextendedproperty`：
+    // 表级、列级各出一条独立语句，排在 CREATE TABLE 之后。@level0 是 schema，
+    // 空 schema 按 SQL Server 默认 `dbo`；属性值里的单引号沿用 `sql_literal` 双写。
+    if is_sqlserver {
+        let ss_schema = if schema.trim().is_empty() { "dbo" } else { schema.trim() };
+        let ss_table = table.trim();
+        if !options.comment.trim().is_empty() {
+            sql.push_str(&format!(
+                "\nEXEC sp_addextendedproperty @name=N'MS_Description', @value=N'{}', \
+                 @level0type=N'SCHEMA', @level0name=N'{}', @level1type=N'TABLE', @level1name=N'{}';",
+                sql_literal(options.comment.trim()),
+                sql_literal(ss_schema),
+                sql_literal(ss_table),
+            ));
+        }
+        for c in cols.iter().filter(|c| !c.comment.trim().is_empty()) {
+            sql.push_str(&format!(
+                "\nEXEC sp_addextendedproperty @name=N'MS_Description', @value=N'{}', \
+                 @level0type=N'SCHEMA', @level0name=N'{}', @level1type=N'TABLE', @level1name=N'{}', \
+                 @level2type=N'COLUMN', @level2name=N'{}';",
+                sql_literal(c.comment.trim()),
+                sql_literal(ss_schema),
+                sql_literal(ss_table),
+                sql_literal(c.name.trim()),
+            ));
+        }
+    }
     // 索引子页：CREATE TABLE 之后按顺序补 CREATE [UNIQUE] INDEX
     for idx in indexes {
-        if let Some(stmt) = design_index_sql_at(is_mysql, schema, table, idx, cols) {
+        if let Some(stmt) = design_index_sql_at(kind, schema, table, idx, cols) {
             sql.push('\n');
             sql.push_str(&stmt);
         }
@@ -25636,7 +25798,7 @@ impl DaroApp {
                 div()
                     .text_xs()
                     .text_color(muted)
-                    .child("MySQL：CREATE TABLE 尾部的 COMMENT='…'；PostgreSQL：COMMENT ON TABLE … IS '…'；SQL Server 走扩展属性，本版不生成。"),
+                    .child("MySQL：CREATE TABLE 尾部的 COMMENT='…'；PostgreSQL / Oracle：COMMENT ON TABLE / COLUMN … IS '…'；SQL Server：sp_addextendedproperty 扩展属性。"),
             )
             .into_any_element()
     }
@@ -40800,7 +40962,11 @@ impl DaroApp {
                             div()
                                 .text_size(px(12.))
                                 .text_color(muted)
-                                .child("AUTO_INCREMENT"),
+                                .child(if matches!(conn.kind, mock::DbKind::SqlServer) {
+                                    "IDENTITY(1, 1)"
+                                } else {
+                                    "AUTO_INCREMENT"
+                                }),
                         )
                         .into_any_element(),
                 ));
@@ -40833,7 +40999,11 @@ impl DaroApp {
                 }
             }
             let hint = if properties.auto_increment {
-                Some("MySQL / MariaDB 自增：生成 AUTO_INCREMENT。")
+                Some(if matches!(conn.kind, mock::DbKind::SqlServer) {
+                    "勾选生成 IDENTITY(1, 1) 标识列（每表仅一列）。"
+                } else {
+                    "MySQL / MariaDB 自增：生成 AUTO_INCREMENT。"
+                })
             } else if properties.identity {
                 Some("填 ALWAYS / BY DEFAULT 启用 IDENTITY。")
             } else {
@@ -52381,6 +52551,47 @@ mod designer_tests {
         );
         assert!(ss.contains(r#") WITH (FILLFACTOR = 70);"#), "{ss}");
         assert!(!ss.contains("COMMENT ON"), "{ss}");
+        // SQL Server 表注释：sp_addextendedproperty 走 MS_Description，空 schema 落默认 dbo。
+        assert!(
+            ss.contains(
+                "@name=N'MS_Description', @value=N'用户 表', @level0type=N'SCHEMA', @level0name=N'dbo', @level1type=N'TABLE', @level1name=N'users'"
+            ),
+            "{ss}"
+        );
+
+        // 列注释 + 自定义 schema：列级扩展属性排在表级之后，schema 用传入值。
+        let cols_cmt = vec![
+            DesignCol { name: "id".into(), ty: "int".into(), pk: true, ..Default::default() },
+            DesignCol {
+                name: "code".into(),
+                ty: "varchar".into(),
+                comment: "编码'串".into(),
+                ..Default::default()
+            },
+        ];
+        let ss_col = design_create_sql_at(
+            mock::DbKind::SqlServer,
+            "sales",
+            "orders",
+            "",
+            &cols_cmt,
+            &[],
+            &[],
+            &[],
+            &[],
+            &DesignOptions::default(),
+            &[],
+            &[],
+        );
+        // 表选项注释为空 → 不出表级属性；仅列级出现，单引号双写，schema=sales。
+        assert!(
+            ss_col.contains(
+                "@value=N'编码''串', @level0type=N'SCHEMA', @level0name=N'sales', @level1type=N'TABLE', @level1name=N'orders', @level2type=N'COLUMN', @level2name=N'code'"
+            ),
+            "{ss_col}"
+        );
+        assert!(!ss_col.contains("@level2name=N'id'"), "无注释的列不出属性：{ss_col}");
+        assert!(!ss_col.contains("@level1name=N'users'"), "{ss_col}");
 
         // 单引号双写
         let quoted = DesignOptions {
@@ -53076,7 +53287,7 @@ mod designer_tests {
             },
         ];
         let sql_of = |idx: &DesignIndex| {
-            design_index_sql_at(true, "", "users", idx, &cols).unwrap_or_default()
+            design_index_sql_at(mock::DbKind::MySql, "", "users", idx, &cols).unwrap_or_default()
         };
         let field = |sub: &str| IndexField {
             sub_part: sub.into(),
@@ -53139,7 +53350,7 @@ mod designer_tests {
         assert_eq!(mysql_index_kind(&legacy_uq), "UNIQUE");
         // PG 口径不受影响：kind 是 MySQL 专属列，方法空着也不该冒出 FULLTEXT
         let pg = design_index_sql_at(
-            false,
+            mock::DbKind::PostgreSql,
             "",
             "users",
             &DesignIndex {
@@ -53152,6 +53363,344 @@ mod designer_tests {
         .unwrap_or_default();
         assert!(pg.starts_with("CREATE INDEX \"idx_name\" ON \"users\" ("), "{pg}");
         assert!(!pg.contains("FULLTEXT"), "{pg}");
+    }
+
+    /// SQL Server 索引 DDL：`CREATE [UNIQUE] INDEX "name" ON "schema"."table" (cols)`，
+    /// 绝不能带 PG 的 USING / CONCURRENTLY / WITH(fillfactor) / TABLESPACE / COMMENT ON INDEX，
+    /// 列也只剩排序方向（DESC），不发 opclass / NULLS FIRST-LAST。
+    #[test]
+    fn sqlserver_index_sql_shape() {
+        let cols = vec![
+            DesignCol { name: "id".into(), ty: "int".into(), pk: true, ..Default::default() },
+            DesignCol { name: "name".into(), ty: "varchar".into(), ..Default::default() },
+        ];
+        let idx = DesignIndex {
+            name: "ix_name".into(),
+            unique: true,
+            method: "hash".into(),
+            concurrent: true,
+            fillfactor: "70".into(),
+            tablespace: "fast".into(),
+            comment: "注释".into(),
+            fields: vec![
+                IndexField {
+                    sort: "DESC".into(),
+                    opclass: "varchar_pattern_ops".into(),
+                    nulls: "NULLS LAST".into(),
+                    ..IndexField::make("id", "int")
+                },
+                IndexField::make("name", "varchar"),
+            ],
+            ..Default::default()
+        };
+        let sql =
+            design_index_sql_at(mock::DbKind::SqlServer, "dbo", "users", &idx, &cols).unwrap();
+        assert_eq!(
+            sql,
+            r#"CREATE UNIQUE INDEX "ix_name" ON "dbo"."users" ("id" DESC, "name");"#
+        );
+        for bad in [
+            "USING",
+            "CONCURRENTLY",
+            "WITH (",
+            "TABLESPACE",
+            "COMMENT ON",
+            "varchar_pattern_ops",
+            "NULLS",
+        ] {
+            assert!(!sql.contains(bad), "SQL Server 索引不该有 {bad}：{sql}");
+        }
+    }
+
+    /// Oracle 索引 DDL：`CREATE [UNIQUE] INDEX "name" ON "schema"."table" (cols) TABLESPACE ts;`
+    /// 列只保留排序方向；不得带 PG 的 USING / CONCURRENTLY / WITH / COMMENT ON INDEX / opclass / NULLS。
+    #[test]
+    fn oracle_index_sql_shape() {
+        let cols = vec![
+            DesignCol { name: "id".into(), ty: "NUMBER".into(), pk: true, ..Default::default() },
+            DesignCol { name: "nm".into(), ty: "VARCHAR2".into(), ..Default::default() },
+        ];
+        let mk = |ts: &str| DesignIndex {
+            name: "ix_name".into(),
+            unique: true,
+            method: "bitmap".into(),
+            concurrent: true,
+            fillfactor: "70".into(),
+            tablespace: ts.into(),
+            comment: "注释".into(),
+            fields: vec![
+                IndexField {
+                    sort: "ASC".into(),
+                    opclass: "varchar2_ops".into(),
+                    nulls: "NULLS LAST".into(),
+                    ..IndexField::make("id", "NUMBER")
+                },
+                IndexField {
+                    sort: "DESC".into(),
+                    ..IndexField::make("nm", "VARCHAR2")
+                },
+            ],
+            ..Default::default()
+        };
+        let sql =
+            design_index_sql_at(mock::DbKind::Oracle, "app", "users", &mk("IDX_TS"), &cols).unwrap();
+        assert_eq!(
+            sql,
+            r#"CREATE UNIQUE INDEX "ix_name" ON "app"."users" ("id", "nm" DESC) TABLESPACE IDX_TS;"#
+        );
+        // 无表空间时不出 TABLESPACE，也不留孤立空格。
+        let no_ts =
+            design_index_sql_at(mock::DbKind::Oracle, "app", "users", &mk(""), &cols).unwrap();
+        assert_eq!(
+            no_ts,
+            r#"CREATE UNIQUE INDEX "ix_name" ON "app"."users" ("id", "nm" DESC);"#
+        );
+        for bad in [
+            "USING",
+            "CONCURRENTLY",
+            "WITH (",
+            "COMMENT ON",
+            "bitmap",
+            "varchar2_ops",
+            "NULLS",
+            "fillfactor",
+        ] {
+            assert!(!sql.contains(bad) && !no_ts.contains(bad), "Oracle 索引不该有 {bad}：{sql} / {no_ts}");
+        }
+    }
+
+    /// ClickHouse 建表 DDL：反引号标识符、必须 ENGINE（空默认 MergeTree）、
+    /// MergeTree 系补 ORDER BY（留空回退主键、无主键落 tuple()），非 MergeTree 引擎不发 ORDER BY；
+    /// 类型串原样（不吃 len 的 `(255)`）、无内联 PRIMARY KEY / 约束、列注释走行内 COMMENT。
+    #[test]
+    fn clickhouse_create_sql_engine_and_order() {
+        let cols = vec![
+            DesignCol { name: "id".into(), ty: "UInt64".into(), len: "255".into(), pk: true, ..Default::default() },
+            DesignCol {
+                name: "name".into(),
+                ty: "String".into(),
+                len: "255".into(),
+                default: "'x'".into(),
+                comment: "名 称".into(),
+                ..Default::default()
+            },
+        ];
+        let sql = design_create_sql_at(
+            mock::DbKind::ClickHouse,
+            "logs",
+            "events",
+            "",
+            &cols,
+            &[],
+            &[],
+            &[],
+            &[],
+            &DesignOptions::default(),
+            &[],
+            &[],
+        );
+        assert!(sql.starts_with("CREATE TABLE `logs`.`events` ("), "{sql}");
+        assert!(sql.contains("`id` UInt64,"), "{sql}");
+        assert!(sql.contains("`name` String DEFAULT 'x' COMMENT '名 称'"), "{sql}");
+        assert!(sql.ends_with(") ENGINE = MergeTree ORDER BY (`id`);"), "{sql}");
+        // ClickHouse 类型自描述，len=255 不该被拼进去；也没有 SQL 内联主键 / COMMENT ON
+        for bad in ["(255)", "PRIMARY KEY", "COMMENT ON", "\""] {
+            assert!(!sql.contains(bad), "ClickHouse 不该出现 {bad}：{sql}");
+        }
+
+        // 显式 engine + order_by + 表注释。
+        let opts = DesignOptions {
+            engine: "ReplacingMergeTree(ts)".into(),
+            order_by: "(id, name)".into(),
+            comment: "事件 表".into(),
+            ..Default::default()
+        };
+        let sql2 = design_create_sql_at(
+            mock::DbKind::ClickHouse,
+            "",
+            "t",
+            "",
+            &cols,
+            &[],
+            &[],
+            &[],
+            &[],
+            &opts,
+            &[],
+            &[],
+        );
+        assert!(sql2.starts_with("CREATE TABLE `t` ("), "{sql2}");
+        assert!(
+            sql2.ends_with(") ENGINE = ReplacingMergeTree(ts) ORDER BY (id, name) COMMENT '事件 表';"),
+            "{sql2}"
+        );
+
+        // 非 MergeTree 引擎、没给 order_by → 不发 ORDER BY。
+        let mem = DesignOptions { engine: "Memory".into(), ..Default::default() };
+        let sql3 = design_create_sql_at(
+            mock::DbKind::ClickHouse,
+            "d",
+            "m",
+            "",
+            &cols,
+            &[],
+            &[],
+            &[],
+            &[],
+            &mem,
+            &[],
+            &[],
+        );
+        assert!(sql3.ends_with(") ENGINE = Memory;"), "{sql3}");
+        assert!(!sql3.contains("ORDER BY"), "{sql3}");
+
+        // MergeTree 但无主键 → ORDER BY tuple()。
+        let nopk = vec![DesignCol { name: "a".into(), ty: "Int32".into(), ..Default::default() }];
+        let sql4 = design_create_sql_at(
+            mock::DbKind::ClickHouse,
+            "d",
+            "n",
+            "",
+            &nopk,
+            &[],
+            &[],
+            &[],
+            &[],
+            &DesignOptions::default(),
+            &[],
+            &[],
+        );
+        assert!(sql4.ends_with(") ENGINE = MergeTree ORDER BY tuple();"), "{sql4}");
+    }
+
+    /// SQL Server 标识列：整数列出现「自增」开关且勾上后禁默认值，
+    /// CREATE 预览生成 `IDENTITY(1, 1)`；非整型（varchar / decimal）不给开关。
+    #[test]
+    fn sqlserver_identity_property_and_create_ddl() {
+        let int_col = DesignCol {
+            name: "id".into(),
+            ty: "int".into(),
+            len: String::new(),
+            pk: true,
+            auto_inc: true,
+            ..Default::default()
+        };
+        let props = DesignFieldProperties::of(mock::DbKind::SqlServer, &int_col);
+        assert!(props.auto_increment, "SQL Server int 应暴露「自增」开关");
+        assert!(
+            !props.default_allowed(&int_col),
+            "标识列不该再有默认值"
+        );
+        for ty in ["varchar", "decimal", "nvarchar(50)"] {
+            let c = DesignCol {
+                name: "x".into(),
+                ty: ty.into(),
+                auto_inc: true,
+                ..Default::default()
+            };
+            assert!(
+                !DesignFieldProperties::of(mock::DbKind::SqlServer, &c).auto_increment,
+                "{ty} 不该出「自增」开关"
+            );
+        }
+
+        let cols = vec![int_col];
+        let sql = design_create_sql(
+            mock::DbKind::SqlServer,
+            "users",
+            &cols,
+            &[],
+            &[],
+            &[],
+            &[],
+            &DesignOptions::default(),
+            &[],
+            &[],
+        );
+        assert!(sql.contains("\"id\" int IDENTITY(1, 1)"), "{sql}");
+        assert!(sql.contains("PRIMARY KEY (\"id\")"), "{sql}");
+    }
+
+    /// Oracle 新建表 DDL：TABLESPACE 落尾部，表 / 列注释走 COMMENT ON TABLE / COLUMN；
+    /// 不该误发 PG 的 fillfactor / OWNER TO、MySQL 的 COMMENT=、SQL Server 的扩展属性。
+    #[test]
+    fn oracle_create_sql_tablespace_and_comments() {
+        let cols = vec![
+            DesignCol {
+                name: "id".into(),
+                ty: "NUMBER".into(),
+                len: String::new(),
+                pk: true,
+                not_null: true,
+                comment: "编号".into(),
+                ..Default::default()
+            },
+            DesignCol {
+                name: "nm".into(),
+                ty: "VARCHAR2".into(),
+                len: "50".into(),
+                default: "'NEW'".into(),
+                comment: "名称".into(),
+                ..Default::default()
+            },
+        ];
+        let opts = DesignOptions {
+            comment: "用户 表".into(),
+            tablespace: "USERS".into(),
+            fillfactor: "70".into(),
+            ..Default::default()
+        };
+        // owner 传非空：Oracle 没有 ALTER TABLE … OWNER，必须被忽略。
+        let sql = design_create_sql_at(
+            mock::DbKind::Oracle,
+            "app",
+            "users",
+            "sa",
+            &cols,
+            &[],
+            &[],
+            &[],
+            &[],
+            &opts,
+            &[],
+            &[],
+        );
+        assert!(sql.starts_with(r#"CREATE TABLE "app"."users" ("#), "{sql}");
+        assert!(sql.contains(r#""id" NUMBER NOT NULL,"#), "{sql}");
+        assert!(sql.contains(r#""nm" VARCHAR2(50) DEFAULT 'NEW',"#), "{sql}");
+        assert!(sql.contains(r#"PRIMARY KEY ("id")"#), "{sql}");
+        assert!(sql.contains(r#") TABLESPACE USERS;"#), "{sql}");
+        assert!(
+            sql.contains(r#"COMMENT ON TABLE "app"."users" IS '用户 表';"#),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(r#"COMMENT ON COLUMN "app"."users"."id" IS '编号';"#),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(r#"COMMENT ON COLUMN "app"."users"."nm" IS '名称';"#),
+            "{sql}"
+        );
+        for bad in ["fillfactor", "FILLFACTOR", "OWNER TO", "AUTO_INCREMENT", "IDENTITY", "sp_addextendedproperty", "COMMENT='"] {
+            assert!(!sql.contains(bad), "Oracle 不该出现 {bad}：{sql}");
+        }
+        // 表空间留空时不该出现孤零零的 TABLESPACE。
+        let no_ts = design_create_sql_at(
+            mock::DbKind::Oracle,
+            "",
+            "t",
+            "",
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &DesignOptions::default(),
+            &[],
+            &[],
+        );
+        assert!(!no_ts.contains("TABLESPACE"), "{no_ts}");
     }
 
     /// 主表格「字段」格只列列名：排序 / Nulls / 运算符类别都不上格；
@@ -54930,7 +55479,7 @@ COMMIT;"),
             assert!(d.popup.is_none(), "确定后对话框收掉");
             // 格子里的摘要带上前缀长度，DDL 也一样
             assert_eq!(d.indexes[0].fields[1].summary_mysql(), "`name`(8)");
-            let sql = design_index_sql_at(true, "", "users", &d.indexes[0], &d.cols)
+            let sql = design_index_sql_at(mock::DbKind::MySql, "", "users", &d.indexes[0], &d.cols)
                 .unwrap_or_default();
             assert!(sql.contains("(`org_id`, `name`(8), `id`)"), "{sql}");
         });
@@ -54941,7 +55490,7 @@ COMMIT;"),
             a.design_set_index_kind(did, 0, "FULLTEXT".into(), cx);
             let d = a.opened[0].dstate.as_ref().unwrap();
             assert!(!d.indexes[0].unique, "选 FULLTEXT 后唯一位跟着清掉");
-            let sql = design_index_sql_at(true, "", "users", &d.indexes[0], &d.cols)
+            let sql = design_index_sql_at(mock::DbKind::MySql, "", "users", &d.indexes[0], &d.cols)
                 .unwrap_or_default();
             assert!(sql.starts_with("CREATE FULLTEXT INDEX"), "{sql}");
             assert!(!sql.contains("USING"), "{sql}");
@@ -55151,7 +55700,7 @@ COMMIT;"),
                     assert_eq!(idx.tablespace, "pg_default");
                 }
                 let ds = a.opened[0].dstate.as_ref().unwrap();
-                let sql = design_index_sql_at(false, "", "t", &ds.indexes[0], &ds.cols).unwrap();
+                let sql = design_index_sql_at(mock::DbKind::PostgreSql, "", "t", &ds.indexes[0], &ds.cols).unwrap();
                 assert!(sql.contains("CREATE UNIQUE INDEX CONCURRENTLY"), "{sql}");
                 assert!(sql.contains("USING GIST"), "{sql}");
                 assert!(sql.contains("WITH (buffering = on)"), "{sql}");
@@ -56457,6 +57006,37 @@ COMMIT;"),
 
         col.ty = "rowversion".into();
         assert_eq!(design_col_sql(SqlServer, &col), "\"sample\" rowversion");
+
+        // SQL Server 整数标识列：IDENTITY(1, 1)，排在 NOT NULL 之后、无默认值。
+        let mut ss_col = DesignCol {
+            name: "sample".into(),
+            ty: "int".into(),
+            len: String::new(),
+            auto_inc: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            design_col_sql(SqlServer, &ss_col),
+            "\"sample\" int IDENTITY(1, 1)"
+        );
+        ss_col.not_null = true;
+        assert_eq!(
+            design_col_sql(SqlServer, &ss_col),
+            "\"sample\" int NOT NULL IDENTITY(1, 1)"
+        );
+        // 取消勾选 → 退回普通 int，不出 IDENTITY。
+        ss_col.auto_inc = false;
+        assert_eq!(design_col_sql(SqlServer, &ss_col), "\"sample\" int NOT NULL");
+        // decimal 系不在整型家族白名单里 → 不给 IDENTITY 开关（勾了也不生成）。
+        let dec = DesignCol {
+            name: "amt".into(),
+            ty: "decimal".into(),
+            len: "10".into(),
+            dec: "2".into(),
+            auto_inc: true,
+            ..Default::default()
+        };
+        assert_eq!(design_col_sql(SqlServer, &dec), "\"amt\" decimal(10,2)");
 
         col.ty = "int8".into();
         col.gen_expr = "source * 2".into();

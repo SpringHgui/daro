@@ -3556,7 +3556,7 @@ fn sqlite_create_script(table: &str, meta: &crate::DesignMeta, with_indexes: boo
     let mut sql = format!("CREATE TABLE {} (\n{}\n);", q(table), lines.join(",\n"));
     if with_indexes {
         for idx in &meta.indexes {
-            if let Some(stmt) = crate::design_index_sql_at(false, "", table, idx, &meta.cols) {
+            if let Some(stmt) = crate::design_index_sql_at(DbKind::SQLite, "", table, idx, &meta.cols) {
                 sql.push('\n');
                 sql.push_str(&stmt);
             }
@@ -3713,7 +3713,7 @@ fn table_diff(
         match dst.indexes.iter().find(|b| idx_name(b) == name) {
             None => {
                 if let Some(stmt) =
-                    crate::design_index_sql_at(is_mysql, schema, table, idx, &src.cols)
+                    crate::design_index_sql_at(kind, schema, table, idx, &src.cols)
                 {
                     d.tail.push(stmt);
                     idx_add += 1;
@@ -3723,7 +3723,7 @@ fn table_diff(
             Some(_) => {
                 d.head.push(drop_index(&name));
                 if let Some(stmt) =
-                    crate::design_index_sql_at(is_mysql, schema, table, idx, &src.cols)
+                    crate::design_index_sql_at(kind, schema, table, idx, &src.cols)
                 {
                     d.tail.push(stmt);
                     idx_chg += 1;
@@ -4010,7 +4010,7 @@ fn sqlite_rebuild(table: &str, src: &crate::DesignMeta, dst: &crate::DesignMeta)
     // 索引名在 SQLite 里是整库唯一的：老表和临时表同时存在时建不上，
     // 等改名之后再按源端索引补建。
     for idx in &src.indexes {
-        if let Some(stmt) = crate::design_index_sql_at(false, "", table, idx, &src.cols) {
+        if let Some(stmt) = crate::design_index_sql_at(DbKind::SQLite, "", table, idx, &src.cols) {
             sql.push_str(&stmt);
             sql.push('\n');
         }
