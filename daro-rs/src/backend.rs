@@ -54,6 +54,19 @@ pub fn is_read_only(kind: DbKind) -> bool {
     )
 }
 
+/// 引擎层是否连 DDL 都下不了。与 [`is_read_only`]（**数据写回**只读）正交：
+/// 后者管网格 INSERT/UPDATE/DELETE、导入、复制粘贴这类会动用户数据的路径；
+/// 这里只管建表 / 改表 / 删表这类结构变更。
+///
+/// - MongoDB：没有 SQL 层，DDL 无从下发。
+/// - Access：纯 Rust 只读解析库文件，不开写。
+/// - Snowflake：SQL API 能 DDL，但未连真机回归就不开写口（同 [`is_read_only`] 的保守取向）。
+/// - ClickHouse：**不在这里**——它的 CREATE / DROP 是同步可下发的，只是网格数据写回
+///   受限（见 [`is_read_only`]）。所以 ClickHouse 可以打开「新建表」设计器、走 DDL 通路。
+pub fn ddl_read_only(kind: DbKind) -> bool {
+    matches!(kind, DbKind::MongoDb | DbKind::Access | DbKind::Snowflake)
+}
+
 /// 这条连接走不走真库。
 ///
 /// 引擎有真驱动 ≠ 这条连接连真库：标了 `demo` 的演示条目只提供假数据，
@@ -1509,6 +1522,31 @@ pub fn probe(conn: &Connection) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 数据写回只读与「DDL 只读」是两个正交谓词：
+    /// ClickHouse 写回受限但仍可下发建表 DDL；Mongo / Access / Snowflake 连 DDL 都不行；
+    /// 普通可写引擎两个都放行。
+    #[test]
+    fn writeback_and_ddl_read_only_are_orthogonal() {
+        // ClickHouse：数据写回只读，但 DDL 可下发（唯一一处两谓词取值不同）。
+        assert!(is_read_only(DbKind::ClickHouse), "ClickHouse 网格写回仍只读");
+        assert!(!ddl_read_only(DbKind::ClickHouse), "ClickHouse 建表 DDL 应放行");
+        // 既不能写回也不能 DDL。
+        for k in [DbKind::MongoDb, DbKind::Access, DbKind::Snowflake] {
+            assert!(is_read_only(k) && ddl_read_only(k), "{k:?} 两个谓词都该挡住");
+        }
+        // 正常可写引擎：两个都不挡。
+        for k in [
+            DbKind::MySql,
+            DbKind::MariaDb,
+            DbKind::PostgreSql,
+            DbKind::SQLite,
+            DbKind::SqlServer,
+            DbKind::Oracle,
+        ] {
+            assert!(!is_read_only(k) && !ddl_read_only(k), "{k:?} 可写也应可 DDL");
+        }
+    }
 
     /// MariaDB 借 MySQL 的驱动落点：注册表键必须和 MySQL 用同一个连接名（一条
     /// 句柄，不能按方言裂成两条），但 `kind()` 要读回 MariaDb——目录 SQL、

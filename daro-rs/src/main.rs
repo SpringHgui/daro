@@ -13415,7 +13415,9 @@ impl DaroApp {
             return;
         };
         let Some(conn) = self.conns.get(c) else { return };
-        if backend::is_read_only(conn.kind) {
+        // 建表走的是 DDL 通路：按「DDL 只读」这道门收放（ClickHouse 数据写回只读，但
+        // CREATE TABLE 同步可下发，所以这里放行；Mongo / Access / Snowflake 连 DDL 都不行）。
+        if backend::ddl_read_only(conn.kind) {
             return;
         }
         let Some(db) = catalog::databases(conn).get(d).copied() else { return };
@@ -45328,11 +45330,16 @@ impl DaroApp {
             .conns
             .get(c)
             .is_some_and(|conn| !backend::is_read_only(conn.kind));
+        // 新建走 DDL 通路：按「DDL 只读」放行（ClickHouse 数据写回只读，但建表可下发）。
+        let can_ddl = self
+            .conns
+            .get(c)
+            .is_some_and(|conn| !backend::ddl_read_only(conn.kind));
         // 查询分类的打开 / 删除落在已保存查询上，没有保存过就没有实体可操作。
         let can_open = has_sel && (cat != 4 || saved_query.is_some());
         let can_design = has_sel && cat != 4 && writable;
         // 实体化视图的新建入口与视图同口径（参考界面里同样是设计器页签）
-        let can_new = has_ctx && matches!(cat, 0 | 1 | 2 | 3 | 4) && (cat == 4 || writable);
+        let can_new = has_ctx && matches!(cat, 0 | 1 | 2 | 3 | 4) && (cat == 4 || can_ddl);
         let can_delete = match cat {
             0 | 1 => sel.is_some_and(|act| self.table_op_available(act, table_ops::TableOp::Drop)),
             3 => sel.is_some_and(|act| self.routine_op_available(act, true)),
@@ -50330,10 +50337,17 @@ fn cat_menu(
         .conns
         .get(c)
         .is_some_and(|conn| !backend::is_read_only(conn.kind));
+    // 新建走 DDL 通路，按「DDL 只读」这道门放行（ClickHouse 建表可下发，数据写回仍只读）；
+    // 导入向导动的是数据，继续跟 `writable` 收口。
+    let can_ddl = me
+        .read(cx)
+        .conns
+        .get(c)
+        .is_some_and(|conn| !backend::ddl_read_only(conn.kind));
     let mut menu = menu;
     match k {
         0 => {
-            if writable {
+            if can_ddl {
                 let me_new = me.clone();
                 menu = menu.submenu(format!("新建{kind}"), window, cx, move |sub, _, _| {
                     // 子项实测（对象级同款）：常规 / 外部 / 分区；只有常规接了设计器
@@ -50380,7 +50394,7 @@ fn cat_menu(
         }
         1 => {
             // 视图分类 / 面板空白：照实测的「新建视图 ▸ 导出向导 · 数据字典(企业版)」
-            if writable {
+            if can_ddl {
                 let me_new = me.clone();
                 menu = menu.item(mi("新建视图").on_click(move |_, window, cx| {
                     me_new.update(cx, |app, cx| {
@@ -50401,7 +50415,7 @@ fn cat_menu(
         }
         2 => {
             // 实体化视图：打开 / 设计 / 新建都走已有通路（设计器见 view_or_function_designer）
-            if writable {
+            if can_ddl {
                 let me_new = me.clone();
                 menu = menu.item(mi("新建实体化视图").on_click(move |_, window, cx| {
                     me_new.update(cx, |app, cx| {
@@ -50420,7 +50434,7 @@ fn cat_menu(
                 .item(ent_item(&me, "数据字典..."));
         }
         3 => {
-            if writable {
+            if can_ddl {
                 let me_new = me.clone();
                 menu = menu.item(mi("新建函数").on_click(move |_, window, cx| {
                     me_new.update(cx, |app, cx| {
@@ -54204,6 +54218,55 @@ mod designer_tests {
             assert!(a.routine_op_available(act, false), "只读引擎仍可用查询页运行");
             cx.notify();
         });
+    }
+
+    /// 谓词拆分后入口可达性回归：ClickHouse 数据写回虽只读，「新建表」设计器仍应打开
+    /// （走 DDL 通路，dstate 非只读）；Snowflake 连 DDL 都挡，设计器不该开。
+    #[gpui_kit::test]
+    fn clickhouse_new_designer_opens_but_snowflake_blocks(cx: &mut TestAppContext) {
+        isolate_store("clickhouse-new-designer");
+        let (handle, app) = open_app(cx);
+        cx.update_window(handle, |_, window, cx| {
+            // ClickHouse：能开，且是可编辑（readonly=false）的新表设计页签。
+            app.update(cx, |a, cx| {
+                a.conns[0].kind = mock::DbKind::ClickHouse;
+                a.conns[0].demo = true;
+                let before = a.opened.len();
+                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 0, 0), window, cx);
+                assert!(a.opened.len() > before, "ClickHouse 新建表设计器应打开");
+                let conn = a.conns[0].clone();
+                let tab = a.opened.last_mut().expect("有设计页签");
+                assert!(tab.design && tab.cat == 0, "开的是新建表设计页签");
+                let ds = tab.dstate.as_mut().expect("设计页签带状态");
+                assert!(!ds.readonly, "ClickHouse 新表可编辑（DDL 通路）");
+                // 保存链路（真实建表脚本）应产出 ClickHouse 形状 DDL：反引号 + ENGINE + ORDER BY。
+                ds.cols = vec![DesignCol {
+                    name: "id".into(),
+                    ty: "UInt64".into(),
+                    pk: true,
+                    ..Default::default()
+                }];
+                let stmts = design_create_script(&conn, "d", "events", ds, 0)
+                    .expect("ClickHouse 建表脚本应生成");
+                assert!(
+                    stmts
+                        .iter()
+                        .any(|s| s.contains("CREATE TABLE `d`.`events`")
+                            && s.contains("ENGINE = MergeTree")
+                            && s.contains("ORDER BY (`id`)")),
+                    "保存脚本应是 CH 形状：{stmts:?}"
+                );
+            });
+            // Snowflake：连 DDL 都挡，不该新增页签。
+            app.update(cx, |a, cx| {
+                a.conns[0].kind = mock::DbKind::Snowflake;
+                a.conns[0].demo = true;
+                let before = a.opened.len();
+                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 0, 0), window, cx);
+                assert_eq!(a.opened.len(), before, "Snowflake 只读引擎不该开新建设计器");
+            });
+        })
+        .unwrap();
     }
 
     /// 运行函数不再只摆 SQL：调用语句进新查询页签并立即执行，结果面板有结果。
