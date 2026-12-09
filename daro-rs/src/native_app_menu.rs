@@ -81,6 +81,7 @@ pub(crate) enum Cmd {
     ComingSoon,
     DesignTable,
     QueryTable,
+    BeginTransaction,
     FilterAdd,
     FilterClear,
     SortAsc,
@@ -606,7 +607,11 @@ fn table_menu(app: &DaroApp) -> Menu {
     };
     let can_design = app.active_object_act().is_some();
     Menu::new("表").items(vec![
-        dead("开始事务"),
+        mi_disabled(
+            "开始事务",
+            Cmd::BeginTransaction,
+            !app.can_begin_transaction(),
+        ),
         sep(),
         mi_disabled("设计表...", Cmd::DesignTable, !can_design),
         mi("查询表...", Cmd::QueryTable),
@@ -911,6 +916,7 @@ pub(crate) fn run_menu_command(
             }
         }
         Cmd::QueryTable => app.query_active_table(window, cx),
+        Cmd::BeginTransaction => app.begin_transaction(cx),
         Cmd::FilterAdd => app.grid_menu_open_filter(true, cx),
         Cmd::FilterClear => app.filter_clear(cx),
         Cmd::SortAsc => app.grid_menu_sort(arg as usize, Some(true), cx),

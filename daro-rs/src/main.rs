@@ -123,6 +123,8 @@ actions!(
         DeleteSelected,
         GridDeleteRows,
         Save,
+        DesignTable,
+        QueryTable,
         GridSelectAll,
         GridCopy,
         GridPaste,
@@ -1240,6 +1242,11 @@ fn wire_global_keys(root: Entity<DaroApp>, win: AnyWindowHandle, cx: &mut App) {
         KeyBinding::new("delete", DeleteSelected, None),
         KeyBinding::new("ctrl-delete", GridDeleteRows, None),
         KeyBinding::new("ctrl-s", Save, None),
+        // 表数据页：Ctrl+D 设计当前表、Ctrl+Q 以查询表方式打开当前表（参考界面同款）。
+        // 两个命令都自带「非表数据页签 / 反查不到对象就空转」的守卫，绑在无上下文
+        // 的全局键位上，离开表页签按下去不会误动作。
+        KeyBinding::new("ctrl-d", DesignTable, None),
+        KeyBinding::new("ctrl-q", QueryTable, None),
         // 全选 / 复制 / 粘贴。输入框自己绑了同名键位且处于焦点时先截获，
         // 这里只对「没在编辑」的网格生效（见 grid_copy 等的守卫）；活动页是
         // 0 号「对象」页时，Ctrl+A / Ctrl+C 分派给对象面板（见 edit_select_all
@@ -1355,6 +1362,30 @@ fn wire_global_keys(root: Entity<DaroApp>, win: AnyWindowHandle, cx: &mut App) {
         cx.defer(move |cx| {
             let _ = win.update(cx, |_, window, cx| {
                 root.update(cx, |this, cx| this.save_current(window, cx));
+            });
+        });
+    });
+    // Ctrl+D 设计表：对活动表数据页签反查对象坐标后打开设计器；非表页签空转。
+    let root_design = root.clone();
+    cx.on_action::<DesignTable>(move |_, cx| {
+        let root = root_design.clone();
+        cx.defer(move |cx| {
+            let _ = win.update(cx, |_, window, cx| {
+                root.update(cx, |this, cx| {
+                    if let Some(act) = this.active_object_act() {
+                        this.open_designer(act, window, cx);
+                    }
+                });
+            });
+        });
+    });
+    // Ctrl+Q 查询表：新开查询页签带出 `SELECT * FROM 限定表名`；非表页签空转。
+    let root_query_table = root.clone();
+    cx.on_action::<QueryTable>(move |_, cx| {
+        let root = root_query_table.clone();
+        cx.defer(move |cx| {
+            let _ = win.update(cx, |_, window, cx| {
+                root.update(cx, |this, cx| this.query_active_table(window, cx));
             });
         });
     });
@@ -7140,11 +7171,17 @@ const PLSQL_SHAPE_WORDS: [&str; 5] = ["OBJECT", "TABLE", "VARRAY", "RECORD", "UN
 /// （双写转义）、`--` 行注释、`/* */` 块注释（PG 嵌套）、`$$` / `$tag$`
 /// 美元引号——这些结构内部的分号不作为语句分隔符。
 /// 末尾无结束符的剩余文本也作为最后一条语句返回。
-/// 已知局限：DELIMITER / GO 指令行未做（mock 档跑不了存储过程）。
+/// 客户端指令行：MySQL 的 `DELIMITER x` 切换语句结束符（该行本身不作为语句、
+/// 也不下发），T-SQL 的 `GO [n]` 结束一个批处理（把前面累积的批处理整段作为
+/// 一条语句下发，可带重复次数）。二者都只在「独占一行、不在引号 / 注释 / 美元
+/// 引号里」时才认，避免误伤名为 go / delimiter 的标识符。
 pub(crate) fn split_sql_statements(script: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut buf = String::new();
     let mut block_depth = 0usize;
+    // 当前语句结束符：默认分号，`DELIMITER x` 会改成 x（如 `$$` / `//`）。
+    // 结束符本身不出现在拆分结果里。
+    let mut delimiter = String::from(";");
     // 引号结构未闭合时的闭合符（`[` 记 `]`）
     let mut quote_close: Option<char> = None;
     // 美元引号未闭合时的完整定界符（含首尾 $）
@@ -7209,8 +7246,10 @@ pub(crate) fn split_sql_statements(script: &str) -> Vec<String> {
             }
             continue;
         }
-        if script[i..].starts_with(';') {
-            if in_body && (open > 0 || pending > 0) {
+        if script[i..].starts_with(delimiter.as_str()) {
+            // 默认分号且仍在 PL/SQL / 触发器体内：分号属于块内部，不拆句。
+            // 自定义结束符（如 `DELIMITER $$` 后的 `$$`）总是整条语句的收尾，照拆。
+            if delimiter == ";" && in_body && (open > 0 || pending > 0) {
                 buf.push(';');
                 i += 1;
                 continue;
@@ -7225,7 +7264,7 @@ pub(crate) fn split_sql_statements(script: &str) -> Vec<String> {
             open = 0;
             case_depth = 0;
             create_like = false;
-            i += 1;
+            i += delimiter.len();
             continue;
         }
         if script[i..].starts_with("--") {
@@ -7270,8 +7309,57 @@ pub(crate) fn split_sql_statements(script: &str) -> Vec<String> {
             }
             let word = &script[start..i];
             let at_start = buf.trim().is_empty();
-            buf.push_str(word);
             let upper = word.to_ascii_uppercase();
+            // MySQL `DELIMITER x` 指令行：整行是客户端指令，不作为语句、不下发，
+            // 只把后续语句的结束符从 `;` 换成 x。
+            if upper == "DELIMITER" && sql_format::at_line_start(script, start) {
+                let line_end = script[i..].find('\n').map(|p| i + p).unwrap_or(script.len());
+                let s = buf.trim();
+                if !s.is_empty() {
+                    out.push(s.to_string());
+                }
+                buf.clear();
+                in_body = false;
+                pending = 0;
+                open = 0;
+                case_depth = 0;
+                create_like = false;
+                let arg = script[i..line_end].trim();
+                if !arg.is_empty() {
+                    delimiter = arg.to_string();
+                }
+                i = line_end;
+                if i < script.len() {
+                    i += 1; // 吃掉换行
+                }
+                continue;
+            }
+            // T-SQL 批处理分隔符 `GO [n]`：整行只含 GO（+ 可选重复次数 / 行注释）
+            // 才算分隔符，否则当普通标识符（表名 / 列名 go）继续拼语句。
+            if upper == "GO" && sql_format::at_line_start(script, start) {
+                if let Some(count) = go_batch_count(&script[i..]) {
+                    let s = buf.trim();
+                    if !s.is_empty() {
+                        let stmt = s.to_string();
+                        for _ in 0..count {
+                            out.push(stmt.clone());
+                        }
+                    }
+                    buf.clear();
+                    in_body = false;
+                    pending = 0;
+                    open = 0;
+                    case_depth = 0;
+                    create_like = false;
+                    let line_end = script[i..].find('\n').map(|p| i + p).unwrap_or(script.len());
+                    i = line_end;
+                    if i < script.len() {
+                        i += 1; // 吃掉换行
+                    }
+                    continue;
+                }
+            }
+            buf.push_str(word);
             if upper == "END" {
                 // `END IF` / `END LOOP` / `END CASE` 关的是内层结构，收不到外层块
                 match plsql_end_modifier(&script[i..]) {
@@ -7352,6 +7440,41 @@ pub(crate) fn split_sql_statements(script: &str) -> Vec<String> {
         out.push(s.to_string());
     }
     out
+}
+
+/// `GO` 词之后到行尾是否构成 T-SQL 批处理分隔符：仅空白、可选重复次数
+/// （SSMS 的 `GO 3` 把前面批处理跑 3 遍，记为次数；`GO 0` 视作 1）、可选
+/// 行注释，然后到换行 / 文件尾。返回 `Some(次数)`；否则 `None`——说明这一行的
+/// `GO` 是普通标识符（如 `SELECT go FROM t`），不能当分隔符。
+fn go_batch_count(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    let mut k = 0usize;
+    while k < bytes.len() && matches!(bytes[k], b' ' | b'\t' | b'\r') {
+        k += 1;
+    }
+    let digits_start = k;
+    while k < bytes.len() && bytes[k].is_ascii_digit() {
+        k += 1;
+    }
+    let count = if k > digits_start {
+        rest[digits_start..k].parse::<usize>().unwrap_or(1).max(1)
+    } else {
+        1
+    };
+    while k < bytes.len() && matches!(bytes[k], b' ' | b'\t' | b'\r') {
+        k += 1;
+    }
+    match bytes.get(k) {
+        None | Some(b'\n') => Some(count),
+        Some(_) => {
+            let tail = &rest[k..];
+            if tail.starts_with("--") || tail.starts_with('#') {
+                Some(count)
+            } else {
+                None
+            }
+        }
+    }
 }
 
 /// 语句是否可能改动库结构。只有这类语句执行成功后才需要失效目录
@@ -29578,6 +29701,29 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
         cx.notify();
     }
 
+    /// 「开始事务」是否可用：与 `begin_transaction` 的守卫一致——活动页签是已连、
+    /// 未借出事务、尚未开事务、且该目标引擎支持用户事务。菜单据此置灰，不留
+    /// 「点了没反应」的假入口。
+    fn can_begin_transaction(&self) -> bool {
+        let Some(ix) = self.active_tab.checked_sub(1) else {
+            return false;
+        };
+        let Some(t) = self.opened.get(ix) else {
+            return false;
+        };
+        if t.tx.is_some() || self.tx_busy.contains(&t.rid) {
+            return false;
+        }
+        let Some(conn) = self.conns.iter().find(|c| c.name == t.conn_name) else {
+            return false;
+        };
+        let schema = tab_schema(conn, t);
+        let Some(target) = backend::Target::of(conn, t.db, schema) else {
+            return false;
+        };
+        target.supports_tx()
+    }
+
     fn begin_transaction(&mut self, cx: &mut Context<Self>) {
         let Some(ix) = self.active_tab.checked_sub(1) else { return; };
         // 后台正用这条事务连接跑 SQL：tx 被借走，期间不允许再开事务
@@ -49695,8 +49841,18 @@ fn table_bar_menu(
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     let mut menu = menu;
-    // 驱动侧还没有跨语句事务态：「开始事务」和页签工具条同款，先留死标签。
-    menu = menu.item(PopupMenuItem::label("开始事务")).separator();
+    // 「开始事务」接已落地的 `begin_transaction`（与页签工具条同一命令）：可开事务
+    // 时高亮、点按即 BEGIN；引擎不支持 / 已开事务 / 事务被后台借用时置灰。
+    let can_txn = me.read(cx).can_begin_transaction();
+    let me_txn = me.clone();
+    menu = menu.item(
+        mi_with_id("开始事务", Some(rid("table-menu/txn")))
+            .disabled(!can_txn)
+            .on_click(move |_, _window, cx| {
+                me_txn.update(cx, |app, cx| app.begin_transaction(cx));
+            }),
+    );
+    menu = menu.separator();
 
     let me_design = me.clone();
     menu = menu.item(
@@ -55576,6 +55732,71 @@ COMMIT;"),
             vec!["DROP PROCEDURE IF EXISTS daro.p1", "SELECT 2"]
         );
 
+        // MySQL `DELIMITER x` 切换结束符：指令行不作为语句、不下发；体内分号不拆，
+        // 直到自定义结束符才收尾；切回 `;` 后照旧。
+        let mysql_proc = "DELIMITER $$\n\
+            CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END$$\n\
+            DELIMITER ;\n\
+            SELECT 3;";
+        assert_eq!(
+            split_sql_statements(mysql_proc),
+            vec![
+                "CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END".to_string(),
+                "SELECT 3".to_string()
+            ]
+        );
+        // 结束符可多字符、可非 `$`；`//` 同样只在 `//` 处收尾
+        assert_eq!(
+            split_sql_statements("DELIMITER //\nSELECT a//SELECT b//"),
+            vec!["SELECT a".to_string(), "SELECT b".to_string()]
+        );
+        // `DELIMITER ;`（含空格）把结束符切回分号后，分号照常拆
+        assert_eq!(
+            split_sql_statements("DELIMITER   ;   \nSELECT 1; SELECT 2"),
+            vec!["SELECT 1".to_string(), "SELECT 2".to_string()]
+        );
+        // 自定义结束符下，字符串 / 注释里的同形状文本不参与拆分
+        assert_eq!(
+            split_sql_statements("DELIMITER $$\nSELECT '$$;x'$$"),
+            vec!["SELECT '$$;x'".to_string()]
+        );
+        // DELIMITER 不是行首 / 是普通标识符时不认作指令（这里当作列名）
+        assert_eq!(
+            split_sql_statements("SELECT delimiter FROM t; SELECT 2"),
+            vec!["SELECT delimiter FROM t".to_string(), "SELECT 2".to_string()]
+        );
+
+        // T-SQL `GO` 批处理分隔符：把前面若干条语句整段作为一条批处理下发
+        assert_eq!(
+            split_sql_statements("USE db\nGO\nCREATE TABLE t (a INT)\nGO"),
+            vec!["USE db".to_string(), "CREATE TABLE t (a INT)".to_string()]
+        );
+        // `GO n` 按次数重复前面批处理
+        assert_eq!(
+            split_sql_statements("SELECT 1\nGO 3"),
+            vec!["SELECT 1".to_string(), "SELECT 1".to_string(), "SELECT 1".to_string()]
+        );
+        // `GO` 后跟行注释仍算分隔符；小写 `go` 也算
+        assert_eq!(
+            split_sql_statements("SELECT 1\ngo -- batch\nSELECT 2\ngO"),
+            vec!["SELECT 1".to_string(), "SELECT 2".to_string()]
+        );
+        // 名为 go 的列 / 表：`GO` 不是独占一行，照常当语句内容
+        assert_eq!(
+            split_sql_statements("SELECT go FROM t"),
+            vec!["SELECT go FROM t".to_string()]
+        );
+        assert_eq!(
+            split_sql_statements("SELECT a, go\nFROM t"),
+            vec!["SELECT a, go\nFROM t".to_string()]
+        );
+        // go_batch_count 单元口径
+        assert_eq!(go_batch_count("\n"), Some(1));
+        assert_eq!(go_batch_count(" 2\r\n"), Some(2));
+        assert_eq!(go_batch_count(" -- x\n"), Some(1));
+        assert_eq!(go_batch_count(" 0"), Some(1));
+        assert_eq!(go_batch_count(" somewhere"), None);
+
         // 结构变更判定：只有 DDL / ATTACH 等才需要重查目录
         assert!(stmt_may_change_schema("create table t (a int)"));
         assert!(stmt_may_change_schema("  ALTER TABLE t ADD COLUMN b TEXT"));
@@ -58210,6 +58431,57 @@ COMMIT;"),
         .unwrap();
         app.update(cx, |a, _| {
             assert_eq!(a.opened[0].data.len(), rows - 2, "选区覆盖的行整行删除");
+        });
+    }
+
+    /// 表数据页 Ctrl+D（设计表）/ Ctrl+Q（查询表）绑到已有命令：走真实全局键位
+    /// （`wire_global_keys → on_action → defer 进窗口`），不是直接调方法。
+    #[gpui_kit::test]
+    fn table_page_ctrl_d_and_ctrl_q(cx: &mut TestAppContext) {
+        isolate_store("ctrldq");
+        let (handle, app) = open_app(cx);
+        cx.update(|cx| wire_global_keys(app.clone(), handle, cx));
+        // 打开演示库的表数据页签（opened[0]，置为活动页签）
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.update(cx, |a, cx| a.open_object(Act::Obj(0, 0, NO_SCHEMA, 0, 0), cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        // Ctrl+D：从活动表数据页反查对象坐标，打开表设计页签
+        cx.update_window(handle, |_, window, cx| {
+            window.press("ctrl-d", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        app.update(cx, |a, _| {
+            assert!(
+                a.opened.iter().any(|t| t.design && t.cat == 0),
+                "Ctrl+D 应打开表设计页签"
+            );
+        });
+
+        // 切回表数据页签（设计页签上 Ctrl+Q 不该动）→ 先确认非表页签空转
+        app.update(cx, |a, cx| {
+            a.active_tab = 1;
+            cx.notify();
+        });
+        // Ctrl+Q：新开查询页签，带出 `SELECT * FROM 限定表名`
+        cx.update_window(handle, |_, window, cx| {
+            window.press("ctrl-q", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        app.update(cx, |a, cx| {
+            let t = a.opened.last().expect("Ctrl+Q 应开新页签");
+            assert!(t.query, "Ctrl+Q 开的是查询页签");
+            let q = t.qstate.as_ref().expect("查询页签带编辑器");
+            assert!(
+                q.editor.read(cx).value().starts_with("SELECT * FROM "),
+                "带出 SELECT 正文：{}",
+                q.editor.read(cx).value()
+            );
         });
     }
 
@@ -67223,6 +67495,84 @@ mod ui_flows {
             })
             .unwrap();
         });
+    }
+
+    /// 顶栏「表」菜单的「开始事务」接到已落地的 `begin_transaction`（不再是死标签）：
+    /// 真 SQLite（支持事务）表数据页上该项可点，点按后页签挂上事务句柄、随即置灰；
+    /// 回滚释放句柄后重新可用。
+    #[gpui_kit::test]
+    fn table_menu_begin_transaction_wires_to_begin_tx(cx: &mut TestAppContext) {
+        isolate_store("tablebarmenu-txn");
+        let (conn, _path) = crate::ui_test_support::sqlite_fixture(
+            "txn_menu",
+            &["CREATE TABLE member (id INTEGER PRIMARY KEY, name TEXT)"],
+        );
+        let conn_name = conn.name.clone();
+        let (handle, app) = open_app(cx);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.update(cx, |a, cx| {
+                a.conns = vec![conn];
+                a.groups.clear();
+                a.sel = Act::Conn(0);
+                a.open_connection(0, cx);
+            });
+        })
+        .unwrap();
+        settle(cx, handle);
+        app.update(cx, |a, _| {
+            let _ = catalog::objects(&a.conns[0], "main", "", 0);
+        });
+        settle(cx, handle);
+        let member = app.update(cx, |a, _| {
+            catalog::objects(&a.conns[0], "main", "", 0)
+                .iter()
+                .position(|t| *t == "member")
+                .expect("目录里有 member")
+        });
+        // 打开表数据页签
+        cx.update_window(handle, |_, _window, cx| {
+            app.update(cx, |a, cx| a.open_object(Act::Obj(0, 0, NO_SCHEMA, 0, member), cx));
+        })
+        .unwrap();
+        settle(cx, handle);
+        app.update(cx, |a, _| {
+            assert!(a.can_begin_transaction(), "真 SQLite 表数据页可开事务");
+        });
+
+        // 铺开菜单条 → 点「表」→ 点「开始事务」
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("title-menu", cx);
+            window.render_frame(cx);
+            window.click("menu/表", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("table-menu/txn").is_some(),
+                "「表」菜单里有「开始事务」项"
+            );
+            window.click("table-menu/txn", cx);
+        })
+        .unwrap();
+        settle(cx, handle);
+        app.update(cx, |a, _| {
+            let t = a.opened.last().expect("表数据页签");
+            assert!(t.tx.is_some(), "点「开始事务」后页签挂上事务句柄");
+            assert!(!a.can_begin_transaction(), "已开事务 → 该项置灰");
+        });
+
+        // 回滚释放句柄后重新可用
+        app.update(cx, |a, cx| a.rollback_transaction(cx));
+        settle(cx, handle);
+        app.update(cx, |a, _| {
+            let t = a.opened.last().expect("表数据页签");
+            assert!(t.tx.is_none(), "回滚后事务句柄释放");
+            assert!(a.can_begin_transaction(), "释放后重新可开事务");
+        });
+
+        crate::sqlite_driver::close(&conn_name);
+        catalog::invalidate();
     }
 
     /// 顶栏「查询」菜单只在激活查询页签时出现（参考界面同款，位置与「表」菜单

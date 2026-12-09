@@ -22,7 +22,7 @@
 | 连接文件导入（.ncx + .ano） | `.ncx` 解析 + 密码解密、`.ano`（Redis base64 JSON）导入导出均已迁移 | ✅ |
 | 连接文件导出 | ✅（生成 + 导出向导 + 保存对话框，含 `.ano`） | ✅ |
 | `csv_codec.dart` / `db_export.dart` / `db_import.dart` | 结果导出五种文本格式（txt/csv/json/xml/html）+ 数据导入向导已迁移；表数据导出向导、SQL 格式导出未做 | 🔶 |
-| `sql_split.dart` | 已迁移（`split_sql` 口径，缺 DELIMITER/GO） | 🔶 |
+| `sql_split.dart` | 已迁移（`split_sql` 口径 + `DELIMITER x` 结束符切换 + T-SQL `GO [n]` 批处理分隔符，纯函数用例覆盖） | ✅ |
 | `sql_completions.dart` | ✅ 本轮迁移（词表 + 前缀匹配 + 弹层实机可用） | ✅ |
 | `lib/theme/sql_highlight.dart` | ✅ 本轮迁移（词法 + 固定配色 + 编辑器高亮适配） | ✅ |
 | `table_design.dart` / `view_rule_dialog` / `function_wizard` | 表设计器 10 个子页全部迁完（字段/索引/外键/唯一键/检查/排除/规则/触发器/选项/注释）+ SQL 预览；真库表打开设计页会反查真实结构（SQLite pragma / MySQL information_schema / PG pg_catalog）；视图/实体化视图「定义」页已迁；ALTER 差异未做 | 🔶 |
