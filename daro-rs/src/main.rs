@@ -8565,9 +8565,9 @@ fn visible_col_window(
 
 /// 滚轮当方向键用：一次滚轮把激活行挪 `dir` 行（±1），视图只在激活行
 /// 要出视口时才跟着滚（`edge` = 允许离边缘几行，见 [WHEEL_EDGE]）。
-/// 滚动条拖离激活行后（激活行在视口外，滚轮方向还把它越推越远），改为
-/// 从当前视口接管：视图就地滚一行，激活行钉到新视口的对应边缘，后续
-/// 滚轮延续贴边跟滚，不会把视图跳回激活行。
+/// 滚动条拖离激活行后（激活行在视口外），无论滚轮方向是把它越推越远还是
+/// 朝它靠拢，都改为从当前视口接管：视图就地滚一行，激活行钉到新视口的
+/// 对应边缘，后续滚轮延续贴边跟滚，不会一格把视图跳回激活行。
 /// `offset_px` 是「已滚过多少像素」（非负，
 /// ScrollHandle 的 y 是负值，取幅度），返回 (新激活行, 新的已滚过像素)。
 /// 抽成纯函数是为了让行换算 / 边缘判定 / 越界收敛都能在 headless 里测。
@@ -8603,6 +8603,22 @@ fn wheel_active_row(
     if cur > last_vis && dir < 0 {
         let new_first = first_vis.saturating_sub(1);
         return (new_first, head_h + new_first as f32 * row_h);
+    }
+    // 镜像方向：激活行仍在视口上方、却向上滚（朝它方向）。旧逻辑用陈旧的
+    // `next`（≈cur）一步把视图吸附回激活行 → 拖到底后一格跳顶。改为就地
+    // 接管：视口上滚一行，激活行钉到新视口上缘，后续逐行贴近而非瞬跳。
+    if cur < first_vis && dir < 0 {
+        let new_first = first_vis.saturating_sub(1);
+        return (new_first, head_h + new_first as f32 * row_h);
+    }
+    // 另一镜像：激活行在视口下方、却向下滚。同样就地接管，视口下滚一行、
+    // 激活行钉到新视口下缘。
+    if cur > last_vis && dir > 0 {
+        let new_first = (first_vis + 1).min(last);
+        return (
+            (new_first + vis_rows - 1).min(last),
+            head_h + new_first as f32 * row_h,
+        );
     }
     let edge = edge.min(vis_rows / 2);
     let lo = first_vis + edge;
@@ -8833,6 +8849,13 @@ struct QueryState {
     conn: String,
     db: usize,
     schema: usize,
+    /// 运行上下文的库 / 模式**名字**：与上面的下标同步维护。`db`/`schema` 是
+    /// 目录缓存里的位置下标，而 `catalog::invalidate()`（查询里跑 DDL、刷新、
+    /// 删库都会触发）会清空库清单，缓存重查回来前 `databases().get(db)` 退化成
+    /// 空串，执行 / 执行计划就连到错误的库（跨库查询里的模式名找不到 → 报
+    /// 「表不存在」）。名字不随缓存清空而丢，执行时以它为准定上下文。
+    db_name: String,
+    schema_name: String,
     /// 页签序号：标题「查询-N」，全局递增不复用
     seq: usize,
     /// 编辑过未保存 → 标题前「*」（参考界面习惯）
@@ -9178,6 +9201,75 @@ struct QueryGridDrag {
     rows_only: bool,
 }
 
+/// 拖选自动滚动盯的是哪张网格：数据页按页签身份定位（下标会随关页漂移），
+/// 查询结果按 qid + 结果页定位。
+#[derive(Clone)]
+enum AutoTarget {
+    Data(TabIdent),
+    Query { qid: u64, oi: usize },
+}
+
+impl AutoTarget {
+    fn same(&self, other: &AutoTarget) -> bool {
+        match (self, other) {
+            (AutoTarget::Query { qid: a, oi: x }, AutoTarget::Query { qid: b, oi: y }) => {
+                a == b && x == y
+            }
+            (AutoTarget::Data(a), AutoTarget::Data(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// 拖选时鼠标停在网格视口边缘的持续自动滚动状态。`mouse` 记事件那一刻的
+/// 指针位置（窗口坐标），循环每拍据此把「鼠标正下方」的行 / 列设为选区焦点，
+/// 内容随滚动下移，焦点就跟着往边缘外爬。
+#[derive(Clone)]
+struct GridAutoScroll {
+    target: AutoTarget,
+    mouse: Point<Pixels>,
+    /// 竖向：-1 向上、+1 向下、0 不滚。
+    dy: i8,
+    /// 横向：-1 向左、+1 向右、0 不滚。
+    dx: i8,
+}
+
+/// 视口边缘多近算「贴边」触发自动滚动（像素）。
+const GRID_EDGE_SCROLL_PX: f32 = 24.;
+/// 自动滚动循环每拍间隔（毫秒）。
+const GRID_EDGE_SCROLL_MS: u64 = 40;
+
+/// 内容坐标 y（=视口内 local_y + 已滚像素）落在哪一行；夹到 [0, total-1]。
+/// 表头占内容顶部 head_h 高，行 i 从 head_h + i*row_h 起。
+fn grid_row_under(local_y: f32, off_y: f32, head_h: f32, row_h: f32, total: usize) -> usize {
+    if total == 0 || row_h <= 0. {
+        return 0;
+    }
+    let r = ((local_y + off_y - head_h) / row_h).floor();
+    if r < 0. {
+        0
+    } else {
+        (r as i64).min(total as i64 - 1).max(0) as usize
+    }
+}
+
+/// 内容坐标 x（=视口内 local_x + 已滚像素）落在哪一列；夹到 [0, widths.len()-1]。
+/// 行首槽 / 行号槽 gutter_w 跟内容一起横滚，先减掉再按列宽累计定位。
+fn grid_col_under(local_x: f32, off_x: f32, gutter_w: f32, widths: &[f32]) -> usize {
+    if widths.is_empty() {
+        return 0;
+    }
+    let content_x = local_x + off_x;
+    let mut cum = gutter_w;
+    for (i, &w) in widths.iter().enumerate() {
+        if content_x < cum + w {
+            return i;
+        }
+        cum += w;
+    }
+    widths.len() - 1
+}
+
 /// 数据网格右键菜单的定格状态：菜单要延后一帧才建，建的时候按这份快照
 /// 出条目，操作再按 ident 回查页签，期间切页 / 关页不会落到别的表上。
 struct GridMenuSnapshot {
@@ -9422,6 +9514,12 @@ struct DaroApp {
     grid_row_drag: Option<GridRowDrag>,
     /// 查询结果网格的拖选（只读网格用）
     query_grid_drag: Option<QueryGridDrag>,
+    /// 拖选时鼠标停在网格视口边缘触发的持续自动滚动状态；None = 没在自动滚。
+    /// 循环靠后台定时器逐格推进，鼠标不用继续动（参考界面同款）。
+    grid_autoscroll: Option<GridAutoScroll>,
+    /// 自动滚动循环的世代号：每次重启 +1，旧循环下一拍发现自己过期即退出，
+    /// 避免改方向 / 换目标时新旧循环叠加。
+    grid_autoscroll_gen: u64,
     col_resize: Option<GridResize>,
     col_drag: Option<GridColDrag>,
     /// 筛选面板底边拖高的瞬态：(起始指针 y, 起始面板高)
@@ -9779,6 +9877,8 @@ impl DaroApp {
             grid_drag: None,
             grid_row_drag: None,
             query_grid_drag: None,
+            grid_autoscroll: None,
+            grid_autoscroll_gen: 0,
             col_resize: None,
             col_drag: None,
             pane_drag: None,
@@ -12231,6 +12331,9 @@ impl DaroApp {
         if let Some(q) = Self::query_state_mut(&mut self.opened, qid) {
             q.db = d;
             q.schema = s;
+            if let Some(conn) = self.conns.get(c) {
+                Self::sync_query_ctx_names(conn, q);
+            }
         }
         self.query_run_stmts(qid, split_sql_statements(&sql), window, cx);
         self.pane_note = Some(format!("已在查询页运行「{name}」"));
@@ -15259,6 +15362,8 @@ impl DaroApp {
                 conn: self.conns[ix].name.clone(),
                 db: db0_ix,
                 schema: schema0_ix,
+                db_name: db0.to_string(),
+                schema_name: schema0.to_string(),
                 seq,
                 dirty: false,
                 has_selection: false,
@@ -17345,6 +17450,7 @@ impl DaroApp {
         };
         q.db = db_ix;
         q.schema = tab.schema;
+        Self::sync_query_ctx_names(&conn, q);
         q.editor
             .update(cx, |s, cx| s.set_value(sql, window, cx));
         q.dirty = false;
@@ -17955,6 +18061,7 @@ impl DaroApp {
         if let Some(c) = self.conns.get(conn_ix) {
             if let Some(db_ix) = catalog::databases(c).iter().position(|d| *d == sq.database) {
                 q.db = db_ix;
+                q.db_name = sq.database.clone();
                 let schema_ix = if sq.schema.is_empty() {
                     NO_SCHEMA
                 } else {
@@ -17964,6 +18071,11 @@ impl DaroApp {
                         .unwrap_or(NO_SCHEMA)
                 };
                 q.schema = schema_ix;
+                q.schema_name = if schema_ix == NO_SCHEMA {
+                    String::new()
+                } else {
+                    sq.schema.clone()
+                };
             }
         }
         q.editor.update(cx, |s, cx| s.set_value(sq.sql.clone(), window, cx));
@@ -18382,15 +18494,7 @@ impl DaroApp {
         q.finished_at = None;
         q.result_sub = 0;
         let continue_on_error = q.continue_on_error;
-        let target = self
-            .conns
-            .iter()
-            .find(|c| c.name == q.conn)
-            .and_then(|c| {
-                let db = catalog::databases(c).get(q.db).copied().unwrap_or("");
-                let schema = catalog::schemas(c, db).get(q.schema).copied().unwrap_or("");
-                backend::Target::of(c, db, schema)
-            });
+        let target = Self::query_target(&self.conns, q);
         if let Some(t) = target.as_ref().filter(|t| t.background_ok()) {
             let t = t.clone();
             self.query_run_background(qid, stmts, t, false, continue_on_error, window, cx);
@@ -18461,6 +18565,46 @@ impl DaroApp {
         self.query_finish(qid, outcomes, notes, total_ms, window, cx);
     }
 
+    /// 查询页签的运行上下文（库 / 模式名字 → Target）。
+    ///
+    /// 以页签记住的库 / 模式**名字**为准，名字为空时才退回按下标查目录缓存。
+    /// 这样 `catalog::invalidate()`（查询里跑 DDL、刷新、删库都会触发）清空库
+    /// 清单、而后台重查还没回来的窗口里，执行 / 执行计划仍落在正确的库上——
+    /// 否则 `databases().get(db)` 退化成空串，PG 连到默认库、跨库查询里的模式
+    /// 名找不到，就报「表不存在」。
+    fn query_target(conns: &[mock::Connection], q: &QueryState) -> Option<backend::Target> {
+        let c = conns.iter().find(|cc| cc.name == q.conn)?;
+        let db = if q.db_name.is_empty() {
+            catalog::databases(c).get(q.db).copied().unwrap_or("")
+        } else {
+            q.db_name.as_str()
+        };
+        let schema = if q.schema_name.is_empty() {
+            catalog::schemas(c, db).get(q.schema).copied().unwrap_or("")
+        } else {
+            q.schema_name.as_str()
+        };
+        backend::Target::of(c, db, schema)
+    }
+
+    /// 设完库 / 模式下标后，把它当前指向的名字固化进页签状态，保持名字与下标
+    /// 同步。仅在目录缓存有值时刷新；缓存为空的窗口保留上一次的名字，不清空。
+    fn sync_query_ctx_names(conn: &mock::Connection, q: &mut QueryState) {
+        let Some(db) = catalog::databases(conn).get(q.db).copied() else {
+            return;
+        };
+        q.db_name = db.to_string();
+        q.schema_name = if catalog::has_schemas(conn.kind) {
+            catalog::schemas(conn, db)
+                .get(q.schema)
+                .copied()
+                .unwrap_or("")
+                .to_string()
+        } else {
+            String::new()
+        };
+    }
+
     /// 页签是否还在跑上一轮脚本。
     fn query_running(opened: &[OpenTab], qid: u64) -> bool {
         opened
@@ -18499,19 +18643,7 @@ impl DaroApp {
             cx.notify();
             return;
         }
-        let (conn_name, db_ix, schema_ix) = (q.conn.clone(), q.db, q.schema);
-        let target = self
-            .conns
-            .iter()
-            .find(|c| c.name == conn_name)
-            .and_then(|c| {
-                let db = catalog::databases(c).get(db_ix).copied().unwrap_or("");
-                let schema = catalog::schemas(c, db)
-                    .get(schema_ix)
-                    .copied()
-                    .unwrap_or("");
-                backend::Target::of(c, db, schema)
-            });
+        let target = Self::query_target(&self.conns, q);
         let Some(target) = target else {
             prompt_dialog::open_notice(
                 self.dark,
@@ -19094,6 +19226,83 @@ impl DaroApp {
 
     fn query_grid_drag_end(&mut self) {
         self.query_grid_drag = None;
+        self.grid_autoscroll = None;
+    }
+
+    /// 查询结果网格一拍自动滚动：按方向把视口滚一格，再把「鼠标正下方」的行列
+    /// 设成选区焦点（从行首槽起拖时整行扩）。滚到内容尽头就返回 false 让循环停。
+    fn query_autoscroll_tick(
+        &mut self,
+        qid: u64,
+        oi: usize,
+        dy: i8,
+        dx: i8,
+        mouse: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let rows_only = self.query_grid_drag.map(|d| d.rows_only).unwrap_or(false);
+        let Some(t) = self.opened.iter_mut().find(|t| t.qid == qid) else {
+            return false;
+        };
+        let Some(q) = t.qstate.as_mut() else {
+            return false;
+        };
+        let Some(o) = q.outcomes.get_mut(oi) else {
+            return false;
+        };
+        let rows = o.result.as_ref().map_or(0, |r| r.len());
+        let cols = o.columns.len();
+        if rows == 0 || cols == 0 {
+            return false;
+        }
+        let widths: Vec<f32> = o.columns.iter().map(|c| c.width).collect();
+        let b = t.scroll.bounds();
+        let (vw, vh) = (b.size.width.as_f32(), b.size.height.as_f32());
+        if vw <= 0. || vh <= 0. {
+            return false;
+        }
+        let max = t.scroll.max_offset();
+        let mut off = t.scroll.offset();
+        let mut changed = false;
+        let mut focus_r = o.cell.0;
+        let mut focus_c = o.cell.1;
+        if dy != 0 {
+            let cur = off.y.as_f32().abs();
+            let maxy = max.y.as_f32().max(0.);
+            let new_off = (cur + dy as f32 * Q_ROW_H).clamp(0., maxy);
+            if (new_off - cur).abs() > 0.5 {
+                off.y = px(-new_off);
+                changed = true;
+            }
+            let local_y = (mouse.y - b.origin.y).as_f32();
+            focus_r = grid_row_under(local_y, new_off, 0., Q_ROW_H, rows);
+        }
+        if dx != 0 {
+            let cur = off.x.as_f32().abs();
+            let maxx = max.x.as_f32().max(0.);
+            let step = widths[focus_c.min(cols - 1)].max(1.);
+            let new_off = (cur + dx as f32 * step).clamp(0., maxx);
+            if (new_off - cur).abs() > 0.5 {
+                off.x = px(-new_off);
+                changed = true;
+            }
+            let local_x = (mouse.x - b.origin.x).as_f32();
+            focus_c = grid_col_under(local_x, new_off, Q_ROWNO_W, &widths);
+        }
+        if !changed {
+            return false;
+        }
+        t.scroll.set_offset(off);
+        let focus = if rows_only {
+            (focus_r, cols - 1)
+        } else {
+            (focus_r, focus_c)
+        };
+        let anchor = o.sel.map(|s| s.anchor).unwrap_or(o.cell);
+        o.sel = Some(GridSel { anchor, focus });
+        o.cell = focus;
+        cx.notify();
+        true
     }
 
     /// Ctrl+A：结果网格全选（当前格不动）
@@ -31207,7 +31416,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
             cur,
             row_count,
             dir,
-            Q_GRID_HEADER_H,
+            0.,
             Q_ROW_H,
             viewport_h,
         );
@@ -31370,6 +31579,207 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
         self.grid_drag = None;
         self.grid_row_drag = None;
         self.query_grid_drag = None;
+        self.grid_autoscroll = None;
+    }
+
+    /// 拖选时鼠标移到网格视口边缘：贴边就起一个后台循环逐格自动滚，离开边缘
+    /// 或方向 / 目标变了就重启。`scroll` 是这张网格的滚动句柄，用来量视口尺寸。
+    fn grid_autoscroll_edge(
+        &mut self,
+        target: AutoTarget,
+        scroll: &ScrollHandle,
+        ev: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if !ev.dragging() {
+            return;
+        }
+        let b = scroll.bounds();
+        let (w, h) = (b.size.width.as_f32(), b.size.height.as_f32());
+        if w <= 0. || h <= 0. {
+            return;
+        }
+        let lx = (ev.position.x - b.origin.x).as_f32();
+        let ly = (ev.position.y - b.origin.y).as_f32();
+        let edge = GRID_EDGE_SCROLL_PX;
+        // 滚动条压在视口边缘那一带：贴在那里是拖滚动条，不该触发自动滚动
+        let sb = gpui_kit::base::Scrollbar::width().as_f32();
+        let dy = if ly < edge {
+            -1
+        } else if ly > h - sb - edge {
+            1
+        } else {
+            0
+        };
+        let dx = if lx < edge {
+            -1
+        } else if lx > w - sb - edge {
+            1
+        } else {
+            0
+        };
+        if dy == 0 && dx == 0 {
+            // 回到中间：停掉循环（旧循环下一拍发现状态清空即退出）
+            self.grid_autoscroll = None;
+            return;
+        }
+        let need_start = self
+            .grid_autoscroll
+            .as_ref()
+            .map_or(true, |cur| cur.dy != dy || cur.dx != dx || !cur.target.same(&target));
+        self.grid_autoscroll = Some(GridAutoScroll {
+            target,
+            mouse: ev.position,
+            dy,
+            dx,
+        });
+        if need_start {
+            self.start_grid_autoscroll(cx);
+        }
+    }
+
+    /// 起一个后台自动滚动循环：每 GRID_EDGE_SCROLL_MS 推一格。靠世代号识别自己
+    /// 是否已被更新的循环取代；被取代 / 状态清空 / 滚到尽头都自行退出。
+    fn start_grid_autoscroll(&mut self, cx: &mut Context<Self>) {
+        self.grid_autoscroll_gen += 1;
+        let epoch = self.grid_autoscroll_gen;
+        let ent = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(GRID_EDGE_SCROLL_MS))
+                    .await;
+                let keep = cx.update(|app| {
+                    let Some(entity) = ent.upgrade() else {
+                        return false;
+                    };
+                    entity.update(app, |this, cx| {
+                        if this.grid_autoscroll_gen != epoch {
+                            return false;
+                        }
+                        let active = this
+                            .grid_autoscroll
+                            .as_ref()
+                            .is_some_and(|s| s.dy != 0 || s.dx != 0);
+                        if !active {
+                            this.grid_autoscroll = None;
+                            return false;
+                        }
+                        let progressed = this.grid_autoscroll_tick(cx);
+                        cx.notify();
+                        if !progressed {
+                            this.grid_autoscroll = None;
+                        }
+                        progressed
+                    })
+                });
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 一拍自动滚动：按当前目标分派到数据页 / 查询结果，返回是否还有进展。
+    fn grid_autoscroll_tick(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(st) = self.grid_autoscroll.clone() else {
+            return false;
+        };
+        let (dy, dx, mouse) = (st.dy, st.dx, st.mouse);
+        match st.target {
+            AutoTarget::Query { qid, oi } => self.query_autoscroll_tick(qid, oi, dy, dx, mouse, cx),
+            AutoTarget::Data(ident) => self.data_autoscroll_tick(&ident, dy, dx, mouse, cx),
+        }
+    }
+
+    /// 数据页网格一拍自动滚动：分页 / 列序口径与渲染一致（`disp` 是全局显示序位，
+    /// 滚动内容只含当前页）。滚一格后把鼠标下方的行列设成焦点，从行首槽起拖时整行扩。
+    fn data_autoscroll_tick(
+        &mut self,
+        ident: &TabIdent,
+        dy: i8,
+        dx: i8,
+        mouse: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let rows_only = self.grid_row_drag.is_some();
+        let Some(t) = self.opened.iter_mut().find(|t| same_tab(t, ident)) else {
+            return false;
+        };
+        let order = if t.page.is_none() {
+            Some(visible_data_order(t))
+        } else {
+            None
+        };
+        let existing = order.as_ref().map_or(t.data.len(), Vec::len);
+        let total_rows = existing + t.inserted.len();
+        let (page_start, local_rows) = match t.page.as_ref() {
+            Some(_) => (0usize, total_rows),
+            None => {
+                let size = t.local_page_size();
+                let ps = (t.cell.0 / size) * size;
+                let pe = (ps + size).min(total_rows);
+                (ps, pe.saturating_sub(ps))
+            }
+        };
+        let col_w = grid_auto_col_widths(t);
+        let disp_cols = t.col_order();
+        let widths: Vec<f32> = disp_cols.iter().map(|&c| t.col_width(c, col_w[c])).collect();
+        if local_rows == 0 || widths.is_empty() {
+            return false;
+        }
+        let b = t.scroll.bounds();
+        let (vw, vh) = (b.size.width.as_f32(), b.size.height.as_f32());
+        if vw <= 0. || vh <= 0. {
+            return false;
+        }
+        let max = t.scroll.max_offset();
+        let mut off = t.scroll.offset();
+        let mut changed = false;
+        let mut fd = t.sel.map(|s| s.focus.0).unwrap_or(t.cell.0);
+        let mut fc = t
+            .sel
+            .map(|s| s.focus.1)
+            .unwrap_or_else(|| t.disp_col(t.cell.1));
+        if dy != 0 {
+            let cur = off.y.as_f32().abs();
+            let maxy = max.y.as_f32().max(0.);
+            let new_off = (cur + dy as f32 * T_ROW_H).clamp(0., maxy);
+            if (new_off - cur).abs() > 0.5 {
+                off.y = px(-new_off);
+                changed = true;
+            }
+            let local_y = (mouse.y - b.origin.y).as_f32();
+            fd = page_start + grid_row_under(local_y, new_off, 0., T_ROW_H, local_rows);
+        }
+        if dx != 0 {
+            let cur = off.x.as_f32().abs();
+            let maxx = max.x.as_f32().max(0.);
+            let step = widths[fc.min(widths.len() - 1)].max(1.);
+            let new_off = (cur + dx as f32 * step).clamp(0., maxx);
+            if (new_off - cur).abs() > 0.5 {
+                off.x = px(-new_off);
+                changed = true;
+            }
+            let local_x = (mouse.x - b.origin.x).as_f32();
+            fc = grid_col_under(local_x, new_off, T_GUTTER_W, &widths);
+        }
+        if !changed {
+            return false;
+        }
+        t.scroll.set_offset(off);
+        let last_col = widths.len() - 1;
+        let focus = if rows_only { (fd, last_col) } else { (fd, fc) };
+        let anchor = t
+            .sel
+            .map(|s| s.anchor)
+            .unwrap_or((t.cell.0, t.disp_col(t.cell.1)));
+        t.sel = Some(GridSel { anchor, focus });
+        let cix = disp_cols.get(focus.1).copied().unwrap_or(focus.1);
+        t.cell = (focus.0, cix);
+        cx.notify();
+        true
     }
 
     /// 在表头以外松手：收掉拖起 / 拖宽状态，否则插入竖线会一直画在表上
@@ -38566,9 +38976,10 @@ impl DaroApp {
             T_HEAD_NAME_H + T_HEAD_TYPE_H
         };
         let local_rows = page_end.saturating_sub(page_start);
+        // 竖向滚动内容只剩数据行（表头已移到固定层），故行窗口不再扣表头高度。
         let (first_row, last_row) = visible_row_window(
             t.scroll.offset().y.as_f32().abs(),
-            head_h,
+            0.,
             T_ROW_H,
             measured_view_h(&t.scroll, self.viewport_h),
             local_rows,
@@ -39014,7 +39425,6 @@ impl DaroApp {
             .w(px(total_w))
             .flex_none()
             .relative()
-            .child(header.h(px(head_h)))
             .when(first_row > 0, |s| {
                 s.child(div().flex_none().h(px(first_row as f32 * T_ROW_H)))
             })
@@ -39392,22 +39802,7 @@ impl DaroApp {
                             }),
                     )
                 },
-            )
-            // 拖动重排的插入位竖条：盖在整张网格最上层，从表头顶贯穿到
-            // 表格底部；纯装饰没有命中框，不挡列头的鼠标事件
-            .when_some(drop_x, |s, x| {
-                s.child(
-                    div()
-                        .id(rid("grid-drop-line"))
-                        .absolute()
-                        .left(px(x - 1.))
-                        .top_0()
-                        .bottom_0()
-                        .w(px(2.))
-                        .bg(to_hsla(accent))
-                        .test_support(),
-                )
-            });
+            );
 
         // 页码框：只显示当前页（翻页只有首页 / 上一页 / 下一页 / 最后一页）
         let page_box = div()
@@ -39798,6 +40193,11 @@ impl DaroApp {
         let tab_ix = self.opened.iter().position(|x| std::ptr::eq(x, t));
         let wheel_app = cx.entity().clone();
         let wheel_scroll = t.scroll.clone();
+        // 拖选自动滚动：闭包要 'static，先记住页签身份和滚动句柄（`t` 是渲染期借用）
+        let grid_ident = (t.conn_name.clone(), t.db, t.schema, t.cat, t.obj);
+        let grid_scroll = t.scroll.clone();
+        // 固定表头：表头移出竖向滚动，横向随同一 offset.x 平移，与表体列对齐。
+        let off_x = t.scroll.offset().x.as_f32().abs();
 
         v_flex()
             .id("table-page")
@@ -39822,14 +40222,34 @@ impl DaroApp {
                         cx.listener(|this, _, _, cx| this.grid_header_release(cx)),
                     )
                     .child(
+                        // 固定表头层：贴在网格顶部、不随竖向滚动走；横向按 offset.x
+                        // 平移，与表体列严格对齐（表体在下面的 overflow_scroll 里同样
+                        // 被平移 -offset.x，两者用同一个 visible_col_window 口径）。
+                        div()
+                            .id("table-grid-header")
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(head_h))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left(px(-off_x))
+                                    .child(header.h(px(head_h))),
+                            ),
+                    )
+                    .child(
                         // 不滚动的中间层：竖向滚动条覆盖层挂这里（挂 overflow_scroll
-                        // 的 inner 上会把滚动条当内容一起滚走）。用绝对定位 + 底部内缩
-                        // 拿到确定高度（有横向滚动条时给底部轨道让出 T_HBAR_H），inner
-                        // 撑满它，两者等高，竖向滚动条判溢出才准。
+                        // 的 inner 上会把滚动条当内容一起滚走）。用绝对定位 + 顶部让出
+                        // 固定表头 head_h、底部让出横向轨道 T_HBAR_H，inner 撑满它，
+                        // 两者等高，竖向滚动条判溢出才准。
                         div()
                             .id("table-grid-scroll")
                             .absolute()
-                            .top_0()
+                            .top(px(head_h))
                             .left_0()
                             .right_0()
                             .bottom(if has_h_scroll { px(T_HBAR_H) } else { px(0.) })
@@ -39839,6 +40259,20 @@ impl DaroApp {
                                     .size_full()
                                     .overflow_scroll()
                                     .track_scroll(&t.scroll)
+                            // 拖选时鼠标贴到视口边缘：起持续自动滚动，选区跟着
+                            // 往边缘外爬（同查询结果网格一条路径）。
+                            .on_mouse_move(cx.listener(
+                                move |this, ev: &MouseMoveEvent, _, cx| {
+                                    if this.grid_drag.is_some() || this.grid_row_drag.is_some() {
+                                        this.grid_autoscroll_edge(
+                                            AutoTarget::Data(grid_ident.clone()),
+                                            &grid_scroll,
+                                            ev,
+                                            cx,
+                                        );
+                                    }
+                                },
+                            ))
                             // 滚轮不再滚视图，改成一格一行地移动激活格；
                             // 当前格要出视口时才由回调带走视图。
                             .when_some(tab_ix, move |d, ix| {
@@ -39879,7 +40313,7 @@ impl DaroApp {
                                             dir,
                                             page_start,
                                             local_rows,
-                                            head_h,
+                                            0.,
                                             cx,
                                         );
                                     });
@@ -39895,6 +40329,22 @@ impl DaroApp {
                         // 否则覆盖层会作为滚动内容一起被滚走。
                         .vertical_scrollbar(&t.scroll),
                     )
+                    // 拖动重排的插入位竖条：盖在整张网格最上层，从固定表头顶贯穿到
+                    // 表格底部（含表头 + 表体）；横向随 offset.x 平移与列对齐。纯装饰
+                    // 没有命中框，不挡列头 / 表体的鼠标事件。
+                    .when_some(drop_x, |s, x| {
+                        s.child(
+                            div()
+                                .id(rid("grid-drop-line"))
+                                .absolute()
+                                .left(px(x - 1. - off_x))
+                                .top_0()
+                                .bottom_0()
+                                .w(px(2.))
+                                .bg(to_hsla(accent))
+                                .test_support(),
+                        )
+                    })
                     // 横向滚动条单独占底部一条轨道：绝对贴在 wrap 底边，落在
                     // grid-scroll 让出的 T_HBAR_H 里，不再压住最后一行数据。
                     .when(has_h_scroll, |s| {
@@ -44725,13 +45175,16 @@ impl DaroApp {
 
         // 同数据页：结果集可能上万行，只建视口附近的行，上下用空白撑高。
         let row_count = rows.len();
+        // 竖向滚动内容只剩数据行（表头移到固定层），行窗口不再扣表头高度。
         let (first_row, last_row) = visible_row_window(
             scroll.offset().y.as_f32().abs(),
-            Q_GRID_HEADER_H,
+            0.,
             Q_ROW_H,
             measured_view_h(scroll, self.viewport_h),
             row_count,
         );
+        // 固定表头横向平移量（与表体同一个 offset.x）。
+        let off_x = scroll.offset().x.as_f32().abs();
         // 列多时同样只建视口附近的列
         let view_w = {
             let measured = scroll.bounds().size.width.as_f32();
@@ -44920,7 +45373,6 @@ impl DaroApp {
         let grid = v_flex()
             .w(px(total_w))
             .flex_none()
-            .child(header)
             .when(first_row > 0, |s| {
                 s.child(div().flex_none().h(px(first_row as f32 * Q_ROW_H)))
             })
@@ -45125,11 +45577,50 @@ impl DaroApp {
                         }),
                     )
                     .child(
+                        // 固定表头层：贴网格顶部、不随竖向滚动走；横向按 offset.x
+                        // 平移，与表体列严格对齐。
+                        div()
+                            .id(rid(&format!("qgrid-header/{oi}")))
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(Q_GRID_HEADER_H))
+                            .overflow_hidden()
+                            .test_support()
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left(px(-off_x))
+                                    .child(header),
+                            ),
+                    )
+                    .child(
                         div()
                             .id(rid(&format!("qgrid/{oi}")))
-                            .size_full()
+                            .absolute()
+                            .top(px(Q_GRID_HEADER_H))
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
                             .overflow_scroll()
                             .track_scroll(scroll)
+                            // 拖选时鼠标贴到视口边缘：起持续自动滚动，选区跟着往
+                            // 边缘外爬（鼠标不用继续动，靠后台定时器逐格推进）。
+                            .on_mouse_move({
+                                let sh = scroll.clone();
+                                cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                                    if this.query_grid_drag.is_some() {
+                                        this.grid_autoscroll_edge(
+                                            AutoTarget::Query { qid, oi },
+                                            &sh,
+                                            ev,
+                                            cx,
+                                        );
+                                    }
+                                })
+                            })
                             // 同表数据页：滚轮移动结果网格的激活格，视图只在
                             // 当前格要出视口时才跟着走。
                             .on_scroll({
@@ -45178,6 +45669,9 @@ impl DaroApp {
                 .unwrap_or((0, 0));
             q.db = db;
             q.schema = schema;
+            if let Some(c) = self.conns.iter().find(|c| c.name == q.conn) {
+                Self::sync_query_ctx_names(c, q);
+            }
             t.db = self
                 .conns
                 .iter()
@@ -45196,6 +45690,7 @@ impl DaroApp {
             && let Some(i) = catalog::databases(conn).iter().position(|d| *d == db)
         {
             q.db = i;
+            Self::sync_query_ctx_names(conn, q);
             cx.notify();
         }
         self.reload_query_completion(qid, cx);
@@ -45209,6 +45704,7 @@ impl DaroApp {
             && let Some(i) = catalog::schemas(conn, db).iter().position(|s| *s == schema)
         {
             q.schema = i;
+            Self::sync_query_ctx_names(conn, q);
             cx.notify();
         }
         self.reload_query_completion(qid, cx);
@@ -63916,6 +64412,69 @@ mod tree_menu_tests {
         app.read_with(cx, |a, _| assert_eq!(a.sel_child_count(), (Some(2), "模式")));
     }
 
+    /// 回归：查询页签跑 DDL / 刷新触发 `catalog::invalidate()` 后，库清单缓存
+    /// 暂时为空，此时执行 / 执行计划解析的运行上下文不能因 `q.db` 下标越界
+    /// 退化成空库（跨库查询会报「表不存在」）。页签记住的库名应兜住这一刻。
+    #[gpui_kit::test]
+    fn query_context_survives_empty_databases_cache(cx: &mut TestAppContext) {
+        isolate_store("ctxinv");
+        let conn = mock::Connection::new(
+            "上下文空缓存 MySQL",
+            DbKind::MySql,
+            "127.0.0.1",
+            3306,
+            "appdb",
+            "root",
+            "",
+            "",
+            true,
+        );
+        catalog::seed_databases(&conn, &["appdb", "mysql", "other"]);
+        let (handle, app) = open_app(cx);
+        let qid = cx
+            .update_window(handle, |_, window, cx| {
+                app.update(cx, |a, cx| {
+                    a.conns = vec![conn.clone()];
+                    a.groups.clear();
+                    a.open_query_tab(Some(0), window, cx);
+                    let qid = a.next_qid - 1;
+                    a.query_set_db(qid, "other", cx);
+                    qid
+                })
+            })
+            .unwrap();
+        app.read_with(cx, |a, _| {
+            let q = a
+                .opened
+                .iter()
+                .find(|t| t.qid == qid)
+                .unwrap()
+                .qstate
+                .as_ref()
+                .unwrap();
+            assert_eq!(q.db_name, "other", "切库后库名应同步记住");
+        });
+        // 模拟 invalidate 之后、后台重查没回来的窗口：库清单为空
+        catalog::seed_databases(&conn, &[]);
+        app.read_with(cx, |a, _| {
+            assert!(catalog::databases(&a.conns[0]).is_empty(), "库清单应暂时为空");
+            let q = a
+                .opened
+                .iter()
+                .find(|t| t.qid == qid)
+                .unwrap()
+                .qstate
+                .as_ref()
+                .unwrap();
+            let tg = DaroApp::query_target(&a.conns, q).expect("应解析出运行目标");
+            assert_eq!(
+                tg.space(),
+                "other",
+                "缓存为空时仍按记住的库名定上下文，而非退化成空库"
+            );
+        });
+    }
+
     /// 库行图标只在「这一行的子树正在渲染、且模式清单还在飞」时转圈。
     /// 选中一个开过的库时对象面板会去要模式 / 表清单，键确实进了 loading，
     /// 但折叠着的库行没有子树要加载，点亮它就像单击把库打开了（issue #22 续）。
@@ -65694,7 +66253,334 @@ mod ui_flows {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// 内容坐标 → 行 / 列换算：表头占顶部 head_h，越界夹到端点；列按不等宽累计。
+    #[test]
+    fn grid_row_and_col_under_map_content_coords() {
+        // 表头 39 高、行 22：内容 y=39→第0行，61→第1行，38（表头里）→夹到0
+        assert_eq!(grid_row_under(39., 0., 39., 22., 100), 0);
+        assert_eq!(grid_row_under(61., 0., 39., 22., 100), 1);
+        assert_eq!(grid_row_under(20., 0., 39., 22., 100), 0, "落在表头里夹到首行");
+        // 已滚 220（10 行）：视口内 y=0 对应内容 220 → 第 (220-39)/22≈8 行
+        assert_eq!(grid_row_under(0., 220., 39., 22., 100), 8);
+        // 末尾越界夹到 total-1
+        assert_eq!(grid_row_under(9999., 0., 39., 22., 100), 99);
+        assert_eq!(grid_row_under(0., 0., 39., 22., 0), 0, "空表返回 0");
+
+        // 列：行号槽 11，宽 [100, 50, 80]。内容 x 落在哪一列
+        let w = [100., 50., 80.];
+        assert_eq!(grid_col_under(0., 0., 11., &w), 0);
+        assert_eq!(grid_col_under(120., 0., 11., &w), 1, "11+100 之后进第 1 列");
+        assert_eq!(grid_col_under(170., 0., 11., &w), 2);
+        assert_eq!(grid_col_under(500., 0., 11., &w), 2, "末列右侧夹到末列");
+        // 已横滚 100：视口内 x=0 对应内容 100 → 仍在第 0 列（11..111）
+        assert_eq!(grid_col_under(0., 100., 11., &w), 0);
+    }
+
+    /// 结果网格拖到底边：鼠标按住不再动，后台循环也要持续把选区往下扩、视图
+    /// 跟着滚；松手即停。守住「拖到边缘不会自动滚动」这个缺陷。
+    #[gpui_kit::test]
+    fn query_grid_drag_to_bottom_edge_autoscrolls(cx: &mut TestAppContext) {
+        isolate_store("qgridautoscroll");
+        let (conn, path) = sqlite_fixture(
+            "qgridautoscroll",
+            &[
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)",
+                "INSERT INTO t (v) WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x<200) SELECT 'row'||x FROM cnt",
+            ],
+        );
+        let conn_name = conn.name.clone();
+        let (handle, app) = open_app(cx);
+        cx.update(|cx| wire_global_keys(app.clone(), handle, cx));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.update(cx, |a, cx| {
+                a.conns = vec![conn];
+                a.groups.clear();
+                a.sel = Act::Conn(0);
+                a.open_connection(0, cx);
+            });
+        })
+        .unwrap();
+        settle(cx, handle);
+        cx.update_window(handle, |_, window, cx| {
+            window.click("新建查询", cx);
+            window.render_frame(cx);
+            window.click("qedit", cx);
+            window.input("SELECT id, v FROM t ORDER BY id", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.click_at("qrun-wrap", point(px(10.), px(11.)), cx);
+        })
+        .unwrap();
+        settle(cx, handle);
+
+        // 首格按下，把鼠标按到结果网格底边（贴边）后不再动
+        let edge = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.try_find("qcell/0/0/0").is_some(), "结果网格已渲染");
+                let down = window.find("qcell/0/0/0").bounds().center();
+                let grid = window.find("qgrid-scroll/0").bounds();
+                let edge = point(down.x, grid.bottom() - px(6.));
+                window.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: down,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position: edge,
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Modifiers::default(),
+                    }),
+                    cx,
+                );
+                window.render_frame(cx);
+                edge
+            })
+            .unwrap();
+        let (row0, off0) = app.update(cx, |a, _| {
+            let o = &a.opened[0].qstate.as_ref().unwrap().outcomes[0];
+            (o.cell.0, a.opened[0].scroll.offset().y.as_f32())
+        });
+
+        // 鼠标不动，推进后台时钟：选区应逐格往下扩、视图跟着滚
+        for _ in 0..6 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(GRID_EDGE_SCROLL_MS + 1));
+            cx.run_until_parked();
+            cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+        }
+        let (row1, off1) = app.update(cx, |a, _| {
+            let o = &a.opened[0].qstate.as_ref().unwrap().outcomes[0];
+            (o.cell.0, a.opened[0].scroll.offset().y.as_f32())
+        });
+        assert!(row1 > row0, "贴底边按住应持续扩选：{row0} → {row1}");
+        assert!(off1 < off0, "视图应向下滚（offset.y 更负）：{off0} → {off1}");
+
+        // 松手：拖选与自动滚动都收掉
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: edge,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+        })
+        .unwrap();
+        app.update(cx, |a, _| {
+            assert!(a.query_grid_drag.is_none(), "松手收掉拖选");
+            assert!(a.grid_autoscroll.is_none(), "松手停掉自动滚动");
+        });
+        crate::sqlite_driver::close(&conn_name);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 数据页网格拖到底边：同样持续自动滚动、扩选。守住可编辑网格这条路径。
+    #[gpui_kit::test]
+    fn data_grid_drag_to_bottom_edge_autoscrolls(cx: &mut TestAppContext) {
+        isolate_store("dgridautoscroll");
+        let (conn, path) = sqlite_fixture(
+            "dgridautoscroll",
+            &[
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)",
+                "INSERT INTO t (v) WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x<200) SELECT 'row'||x FROM cnt",
+            ],
+        );
+        let conn_name = conn.name.clone();
+        let (handle, app) = open_app(cx);
+        with_failure_dump(cx, handle, |cx| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                app.update(cx, |a, cx| {
+                    a.conns = vec![conn];
+                    a.groups.clear();
+                    a.sel = Act::Conn(0);
+                    a.open_connection(0, cx);
+                });
+            })
+            .unwrap();
+            settle(cx, handle);
+            app.update(cx, |a, _| {
+                let _ = crate::catalog::objects(&a.conns[0], "main", "", 0);
+            });
+            settle(cx, handle);
+            // 选中库 → 双击表打开数据页
+            cx.update_window(handle, |_, window, cx| {
+                window.double_click("db/0/0", cx);
+            })
+            .unwrap();
+            settle(cx, handle);
+            cx.update_window(handle, |_, window, cx| {
+                window.click(("obj", 0usize), cx);
+                window.click(("obj", 0usize), cx);
+            })
+            .unwrap();
+            settle(cx, handle);
+            cx.update_window(handle, |_, window, _| {
+                assert!(window.try_find("cell/0/0").is_some(), "数据页网格已渲染");
+            })
+            .unwrap();
+
+            let edge = cx
+                .update_window(handle, |_, window, cx| {
+                    window.render_frame(cx);
+                    let down = window.find("cell/0/0").bounds().center();
+                    let grid = window.find("table-grid-inner").bounds();
+                    let edge = point(down.x, grid.bottom() - px(6.));
+                    window.dispatch_event(
+                        PlatformInput::MouseDown(MouseDownEvent {
+                            button: MouseButton::Left,
+                            position: down,
+                            modifiers: Modifiers::default(),
+                            click_count: 1,
+                            first_mouse: false,
+                        }),
+                        cx,
+                    );
+                    window.dispatch_event(
+                        PlatformInput::MouseMove(MouseMoveEvent {
+                            position: edge,
+                            pressed_button: Some(MouseButton::Left),
+                            modifiers: Modifiers::default(),
+                        }),
+                        cx,
+                    );
+                    window.render_frame(cx);
+                    edge
+                })
+                .unwrap();
+            let (row0, off0) = app.update(cx, |a, _| {
+                (a.opened[0].cell.0, a.opened[0].scroll.offset().y.as_f32())
+            });
+            for _ in 0..6 {
+                cx.executor()
+                    .advance_clock(std::time::Duration::from_millis(GRID_EDGE_SCROLL_MS + 1));
+                cx.run_until_parked();
+                cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+                    .unwrap();
+            }
+            let (row1, off1) = app.update(cx, |a, _| {
+                (a.opened[0].cell.0, a.opened[0].scroll.offset().y.as_f32())
+            });
+            assert!(row1 > row0, "数据页贴底边按住应持续扩选：{row0} → {row1}");
+            assert!(off1 < off0, "视图应向下滚：{off0} → {off1}");
+            cx.update_window(handle, |_, window, cx| {
+                window.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        button: MouseButton::Left,
+                        position: edge,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                    }),
+                    cx,
+                );
+                window.render_frame(cx);
+            })
+            .unwrap();
+            app.update(cx, |a, _| {
+                assert!(a.grid_drag.is_none(), "松手收掉拖选");
+                assert!(a.grid_autoscroll.is_none(), "松手停掉自动滚动");
+            });
+        });
+        crate::sqlite_driver::close(&conn_name);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 固定表头：查询结果网格滚到底、再滚回顶，列头始终钉在顶部不消失。
+    #[gpui_kit::test]
+    fn query_grid_header_stays_pinned_when_scrolled(cx: &mut TestAppContext) {
+        isolate_store("qgridheadpin");
+        let (conn, path) = sqlite_fixture(
+            "qgridheadpin",
+            &[
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)",
+                "INSERT INTO t (v) WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x<200) SELECT 'row'||x FROM cnt",
+            ],
+        );
+        let conn_name = conn.name.clone();
+        let (handle, app) = open_app(cx);
+        cx.update(|cx| wire_global_keys(app.clone(), handle, cx));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.update(cx, |a, cx| {
+                a.conns = vec![conn];
+                a.groups.clear();
+                a.sel = Act::Conn(0);
+                a.open_connection(0, cx);
+            });
+        })
+        .unwrap();
+        settle(cx, handle);
+        cx.update_window(handle, |_, window, cx| {
+            window.click("新建查询", cx);
+            window.render_frame(cx);
+            window.click("qedit", cx);
+            window.input("SELECT id, v FROM t ORDER BY id", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.click_at("qrun-wrap", point(px(10.), px(11.)), cx);
+        })
+        .unwrap();
+        settle(cx, handle);
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("qcell/0/0/0").is_some(), "结果网格已渲染");
+            let head_y = window.find("qgrid-header/0").bounds().origin.y;
+
+            // 滚到底
+            app.update(cx, |a, cx| {
+                let mut o = a.opened[0].scroll.offset();
+                o.y = px(-100000.);
+                a.opened[0].scroll.set_offset(o);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let head_bottom = window.find("qgrid-header/0").bounds().origin.y;
+            assert!(
+                (head_bottom - head_y).as_f32().abs() <= 0.5,
+                "滚到底列头仍钉住：{head_y} → {head_bottom}"
+            );
+            assert!(window.try_find("qcell/0/199/0").is_some(), "滚到底末行可见");
+
+            // 滚回顶
+            app.update(cx, |a, cx| {
+                let mut o = a.opened[0].scroll.offset();
+                o.y = px(0.);
+                a.opened[0].scroll.set_offset(o);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let head_top2 = window.find("qgrid-header/0").bounds().origin.y;
+            assert!(
+                (head_top2 - head_y).as_f32().abs() <= 0.5,
+                "滚回顶列头仍在原位：{head_y} → {head_top2}"
+            );
+            assert!(window.try_find("qcell/0/0/0").is_some(), "回顶首行可见");
+        })
+        .unwrap();
+        crate::sqlite_driver::close(&conn_name);
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// 打开真库表：整页数据落地之前，网格正中先盖一张加载卡片（转圈 + 耗时 +
+
+
     /// 已取行数 + 停止）；回执到了卡片收走。取数在后台，测试里不 settle 就停在
     /// 「卡片在屏」那一帧。
     #[gpui_kit::test]
@@ -67041,8 +67927,13 @@ mod grid_virtualization_tests {
         assert_eq!(row, 17);
         assert_eq!(off2, head + 17. * rh, "贴上边缘把视图带回来: {off2}");
 
-        let (row, _) = wheel_active_row(999, 1000, 1, 0., head, rh, view_h, WHEEL_EDGE);
-        assert_eq!(row, 999, "末行不越界");
+        // 激活行在末行、视图却停在顶部（拖滚动条所致）：向下滚（朝它方向）
+        // 就地接管，视图下滚一行、激活行钉到新视口下缘，而非一格弹到末尾；
+        // 仍不越界。
+        let (row, off) = wheel_active_row(999, 1000, 1, 0., head, rh, view_h, WHEEL_EDGE);
+        assert_eq!(row, 16, "拖离后朝激活行方向滚就地接管到视口下缘");
+        assert_eq!(off, head + rh, "视图只下滚一行，不弹到末尾: {off}");
+        assert!(row < 1000, "末行不越界");
         assert_eq!(
             wheel_active_row(0, 0, 1, 0., head, rh, view_h, WHEEL_EDGE),
             (0, 0.),
@@ -67074,9 +67965,12 @@ mod grid_virtualization_tests {
         assert_eq!(off, head + 99. * rh, "拖离后向上滚要就地接着一行: {off}");
         assert_eq!(row, 99, "激活行跟到新视口上缘");
 
-        // 滚轮方向朝激活行时（激活行在上方 + 向上滚）仍是原跟滚：跳回激活行。
+        // 镜像：激活行在上方 + 向上滚（朝它方向）也就地接管，视图上滚一行、
+        // 钉到新视口上缘，绝不一格跳回激活行/顶部（用户报告的 bug）。
         let (row, off) = wheel_active_row(0, 1000, -1, dragged, head, rh, view_h, WHEEL_EDGE);
-        assert_eq!((row, off), (0, head), "朝激活行方向滚照常带视图过去");
+        assert_eq!(off, head + 99. * rh, "朝激活行方向滚也逐行接管: {off}");
+        assert_eq!(row, 99, "激活行钉到新视口上缘");
+        assert!(off < dragged && off > head, "就地向上滚一行，既不跳顶也不跳回激活行");
     }
 
     /// 虚拟窗口：滚动偏移取幅度（ScrollHandle 的 y 是负值），窗口跟着换行。
@@ -67127,6 +68021,71 @@ mod grid_virtualization_tests {
             );
             assert!(window.try_find("cell/0/0").is_none(), "滚走的首行不再建元素");
             assert!(window.try_find("cell/999/0").is_none(), "远处行仍不建");
+        })
+        .unwrap();
+    }
+
+    /// 固定表头：数据页网格滚到底、再滚回顶，列头始终钉在网格顶部不消失
+    /// （守住「滚上滚下列头不见了」这个缺陷）。
+    #[gpui_kit::test]
+    fn data_grid_header_stays_pinned_when_scrolled(cx: &mut TestAppContext) {
+        isolate_store("gridheadpin");
+        let (handle, app) = open_app(cx);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.update(cx, |a, cx| {
+                a.open_object(Act::Obj(0, 0, NO_SCHEMA, 0, 0), cx);
+                let n = a.opened[0].cols.len();
+                let rows: Vec<db_types::Row> = (0..REMOTE_PAGE_SIZE)
+                    .map(|r| Arc::new((0..n).map(|c| format!("r{r}c{c}")).collect()))
+                    .collect();
+                let t = &mut a.opened[0];
+                t.page = Some(RemotePage {
+                    page_no: 0,
+                    page_size: REMOTE_PAGE_SIZE,
+                    total: Some(REMOTE_PAGE_SIZE),
+                    total_where: None,
+                });
+                t.data = Arc::new(rows);
+                t.baseline = t.data.clone();
+            });
+            window.render_frame(cx);
+
+            let grid_top = window.find("table-grid-inner").bounds().origin.y;
+            let head_y = window.find("th/0").bounds().origin.y;
+            // 表头固定在网格顶部：其顶边在 inner（表体）之上，且贴 wrap 顶。
+            assert!(head_y < grid_top, "表头应固定在表体上方：head={head_y} inner={grid_top}");
+
+            // 滚到底
+            app.update(cx, |a, cx| {
+                let mut o = a.opened[0].scroll.offset();
+                o.y = px(-100000.);
+                a.opened[0].scroll.set_offset(o);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let head_bottom = window.find("th/0").bounds().origin.y;
+            assert!(
+                (head_bottom - head_y).as_f32().abs() <= 0.5,
+                "滚到底后列头仍钉在原位：{head_y} → {head_bottom}"
+            );
+            // 底部行确实滚进来了
+            assert!(window.try_find("cell/999/0").is_some(), "滚到底末行可见");
+
+            // 滚回顶
+            app.update(cx, |a, cx| {
+                let mut o = a.opened[0].scroll.offset();
+                o.y = px(0.);
+                a.opened[0].scroll.set_offset(o);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let head_top2 = window.find("th/0").bounds().origin.y;
+            assert!(
+                (head_top2 - head_y).as_f32().abs() <= 0.5,
+                "滚回顶后列头仍在原位：{head_y} → {head_top2}"
+            );
+            assert!(window.try_find("cell/0/0").is_some(), "回顶首行可见");
         })
         .unwrap();
     }
@@ -67275,7 +68234,8 @@ mod grid_virtualization_tests {
             let off = app.update(cx, |a, _| a.opened[0].scroll.offset().y);
             assert!(off.as_f32() < 0., "视图被当前格带走: {off:?}");
             // 视图跟随时吸附到整行边界，否则当前行只剩半行也说不清「跟住了」。
-            let scrolled = -off.as_f32() - Q_GRID_HEADER_H;
+            // 表头已固定、不占滚动内容，故偏移就是纯行高倍数。
+            let scrolled = -off.as_f32();
             assert!(
                 (scrolled / Q_ROW_H).fract().abs() < 1e-3,
                 "跟随后要落在整行边界: {scrolled}"
