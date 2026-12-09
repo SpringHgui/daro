@@ -1064,7 +1064,8 @@ fn is_home_or_any(_app: &DaroApp, _pane_id: u64) -> bool {
     true
 }
 
-/// 页签右键菜单：关闭组 + 移动到新窗口 / 收藏夹（未实现，置灰）+
+/// 页签右键菜单：关闭组 + 移动到新窗口（未实现，置灰）+ 添加到收藏夹（已接
+/// favorites.rs：走 `start_add_favorite_for_tab → add_favorite → favorites::save`）+
 /// 在导航窗格中显示 + 已打开对象清单（左侧 ✓ 标当前页）。
 /// 条目、分隔线按参考界面实测还原；关闭 / 全部关闭挂全局键位
 /// （Ctrl+W / Ctrl+Shift+W），菜单里由键位系统自动补快捷键角标。
@@ -1177,7 +1178,7 @@ fn tab_context_menu(
             .item(PopupMenuItem::new("将选项卡移动到新窗口").disabled(true))
             .separator()
             .item(
-                PopupMenuItem::new("添加到收藏夹…")
+                crate::mi_with_id("添加到收藏夹…", Some(crate::rid("tab-menu/fav")))
                     .disabled(!can_fav)
                     .on_click(move |_, window, cx| {
                         let me = me_fav.clone();

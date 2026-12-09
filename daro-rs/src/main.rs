@@ -63987,6 +63987,69 @@ COMMIT;"),
         });
     }
 
+    /// 页签右键菜单的「添加到收藏夹…」接到 favorites.rs：右键演示库表数据页签 →
+    /// 菜单项可点 → 弹名称输入框（默认名预填）→ 确定后落进首个空槽并写盘。
+    /// 走真实右键 → defer 建菜单 → 新窗口输入框的链路，不是直接调 add_favorite。
+    #[gpui_kit::test]
+    fn tab_menu_add_to_favorites_wires_to_store(cx: &mut TestAppContext) {
+        isolate_store("tabfavmenu");
+        let (handle, app) = open_app(cx);
+        cx.update(|cx| wire_global_keys(app.clone(), handle, cx));
+        with_failure_dump(cx, handle, |cx| {
+            // 打开演示库表数据页签（opened[0] → 页签条 tab/1）
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                app.update(cx, |a, cx| a.open_object(Act::Obj(0, 0, NO_SCHEMA, 0, 0), cx));
+                window.render_frame(cx);
+            })
+            .unwrap();
+
+            // 右键页签（建菜单推到 defer）
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.right_click("tab/1", cx);
+            })
+            .unwrap();
+
+            let before = cx.windows().len();
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+                assert!(window.try_find("popup-menu").is_some(), "右键页签弹应用菜单");
+                assert!(
+                    window.try_find("tab-menu/fav").is_some(),
+                    "页签菜单含「添加到收藏夹…」"
+                );
+                window.click("tab-menu/fav", cx);
+            })
+            .unwrap();
+            settle(cx, handle);
+            assert_eq!(
+                cx.windows().len(),
+                before + 1,
+                "点该项应弹出名称输入框（独立窗口）"
+            );
+            let dialog = *cx.windows().last().unwrap();
+            cx.update_window(dialog, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.try_find("prompt-input").is_some(), "名称输入框在位");
+                window.click("ok", cx);
+            })
+            .unwrap();
+            settle(cx, handle);
+
+            app.update(cx, |a, _| {
+                let filled = a.favorites.iter().filter(|f| f.is_some()).count();
+                assert_eq!(filled, 1, "确定后收藏落进一个空槽");
+            });
+            let persisted = favorites::load();
+            assert!(
+                persisted.iter().any(|f| f.is_some()),
+                "收藏已写盘 favorites.json"
+            );
+        });
+    }
+
     /// 设计表打开真库表：异步反查把真实列 / 主键 / 自增 / 默认值 / 唯一键 /
     /// 索引 / 外键带进模型，且载入后基线等于工作集（打开即「无变更」）。
     #[gpui_kit::test]
