@@ -35032,34 +35032,33 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
         };
         let has_schema = catalog::has_schemas(self.conns[c].kind);
         let s = self.sel.schema().unwrap_or(0);
+        // 真连接的库 / 模式清单是异步加载的（getter 只读缓存，未命中就排队返回空）。
+        // 先把分类落到 sel，面板才会立刻跟着切到函数 / 查询；清单没回来时对象列表
+        // 暂时为空，加载完自动填充，不必等用户再点一次。用索引而非名字落 sel，不算伪造路径。
+        self.sel = Act::Cat(c, d, if has_schema { s } else { NO_SCHEMA }, cat);
+        // 展开树要写真实节点名，只在清单已回来时才做，否则会把假名字写进 expanded / visited。
         let conn_name = self.conns[c].name.clone();
-        // 清单还没回来时不展开到不存在的节点上（getter 顺带把活儿排进队列，
-        // 用户再点一次就有；这里硬展开会把假名字写进 expanded / visited）
         let db_name = match catalog::databases(&self.conns[c]).get(d).copied() {
             Some(v) => v,
             None => return,
-        };
-        let schema_name = if has_schema {
-            match catalog::schemas(&self.conns[c], db_name).get(s).copied() {
-                Some(v) => Some(v),
-                None => return,
-            }
-        } else {
-            None
         };
         let db_key = node_key(&conn_name, db_name);
         self.expanded.insert(conn_name);
         self.expanded.insert(db_key.clone());
         self.visited_dbs.insert(db_key.clone());
-        let scoped = if let Some(name) = schema_name {
-            let key = node_key(&db_key, name);
-            self.expanded.insert(key.clone());
-            key
+        let scoped = if has_schema {
+            match catalog::schemas(&self.conns[c], db_name).get(s).copied() {
+                Some(name) => {
+                    let key = node_key(&db_key, name);
+                    self.expanded.insert(key.clone());
+                    key
+                }
+                None => return,
+            }
         } else {
             db_key
         };
         self.expanded.insert(node_key(&scoped, CATEGORIES[cat].0));
-        self.sel = Act::Cat(c, d, if has_schema { s } else { NO_SCHEMA }, cat);
     }
 
     /// Ribbon「用户」/「其它 → 事件」：在主窗格打开只读工具面板。
@@ -68845,6 +68844,60 @@ mod idle_category_tests {
                 assert_eq!(a.display_cat(), 1, "关库后仍是视图分类");
                 assert!(a.pane_objects().is_empty());
             });
+        })
+        .unwrap();
+    }
+
+    /// 真连接已连上、但库 / 模式清单还没从后台回来（getter 读缓存为空）时，点功能区
+    /// 分类按钮也要立刻把对象面板切过去，而不是停在「表」等用户再点一次。
+    /// 复现的是停在数据库节点（`Act::Db`，pane_cat 会被钉在表）这一路径。
+    #[gpui_kit::test]
+    fn ribbon_switches_panel_before_catalog_loaded(cx: &mut TestAppContext) {
+        isolate_store("idlecatload");
+        let (handle, app) = open_app(cx);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            // 非演示的真 PG 连接：标成已连接，但目录缓存里没有任何库。
+            let mut real = mock::Connection::new(
+                "idlecatload-pg",
+                DbKind::PostgreSql,
+                "127.0.0.1",
+                5432u16,
+                "",
+                "u",
+                "",
+                "",
+                true,
+            );
+            real.demo = false;
+            app.update(cx, |a, _| {
+                a.conns = vec![real];
+                a.groups.clear();
+                a.tool_view = None;
+                a.sel = Act::Db(0, 0);
+            });
+            app.update(cx, |a, _| {
+                assert!(
+                    catalog::databases(&a.conns[0]).is_empty(),
+                    "前置：库清单尚未加载"
+                );
+                assert_eq!(a.pane_cat(), Some(0), "前置：停在表分类");
+            });
+
+            window.click("函数", cx);
+            app.update(cx, |a, _| {
+                assert_eq!(a.pane_cat(), Some(3), "点函数应立刻切到函数分类");
+                assert_eq!(a.display_cat(), 3);
+                assert!(
+                    matches!(a.sel, Act::Cat(0, 0, _, 3)),
+                    "sel 应落到函数分类节点"
+                );
+                // 清单没回来，对象列表保持为空，但分类已切过去。
+                assert!(a.pane_objects().is_empty(), "清单待后台加载");
+            });
+
+            window.click("查询", cx);
+            app.update(cx, |a, _| assert_eq!(a.pane_cat(), Some(4), "再切查询分类"));
         })
         .unwrap();
     }
