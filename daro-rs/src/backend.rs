@@ -1096,6 +1096,332 @@ impl Target {
         }
     }
 
+    /// 引擎展示名（只读说明框标题用）。
+    pub(crate) fn engine_label(&self) -> &'static str {
+        match self {
+            Target::Sqlite { .. } => "SQLite",
+            Target::Access { .. } => "Access",
+            Target::Pg { .. } => "PostgreSQL",
+            Target::MySql { .. } => "MySQL",
+            Target::SqlServer { .. } => "SQL Server",
+            Target::Mongo { .. } => "MongoDB",
+            Target::ClickHouse { .. } => "ClickHouse",
+            Target::Snowflake { .. } => "Snowflake",
+            Target::Oracle { .. } => "Oracle",
+        }
+    }
+
+    /// 该落点锁定的库名（Access 没有库层，回落到空串）。
+    pub(crate) fn db_name(&self) -> &str {
+        match self {
+            Target::Sqlite { db, .. }
+            | Target::Pg { db, .. }
+            | Target::MySql { db, .. }
+            | Target::SqlServer { db, .. }
+            | Target::Mongo { db, .. }
+            | Target::ClickHouse { db, .. }
+            | Target::Snowflake { db, .. }
+            | Target::Oracle { db, .. } => db,
+            Target::Access { .. } => "",
+        }
+    }
+
+    // ── 编辑数据库（ALTER DATABASE）─────────────────────────────────
+    //
+    // 口径与 create_database / drop_database 完全一致：只接真能改库属性
+    // 的引擎（PostgreSQL / MySQL·MariaDB / SQL Server），其余引擎没有服务器级
+    // （PostgreSQL / MySQL·MariaDB / SQL Server），其余引擎没有服务器级
+    // `ALTER DATABASE` 的概念（SQLite 库=文件、Access 只读、Mongo 无可改属性、
+    // ClickHouse 仅限 Replicated 内部元数据、Oracle 需 DBA、Snowflake 全线禁写），
+    // 一律如实返回说明，绝不放假入口或伪造成功。
+
+    /// 读回当前库属性 + 下拉候选 + 只读事实 + 能力位，供编辑对话框预填。
+    /// `supports_edit=false` 时 `facts` 仍可展示（只读说明框用）。
+    pub fn db_props(&self) -> Result<DbProps, String> {
+        self.ensure()?;
+        match self {
+            Target::Pg { conn, params, db, .. } => {
+                // pg_database / 角色是集群级：连维护库 postgres 即可读全部，
+                // 且改名要求不能正连在目标库上——读侧同走维护连接保持单一口径。
+                let maint = params.for_db("postgres");
+                let mk = pg_driver::key(conn, "postgres");
+                pg_driver::ensure(&mk, &maint)?;
+                let q = db.replace('\'', "''");
+                let row = pg_rows(
+                    &mk,
+                    &format!(
+                        "SELECT d.datname, pg_catalog.pg_get_userbyid(d.datdba), \
+                         COALESCE(shobj_description(d.oid, 'pg_database'), ''), \
+                         d.datconnlimit, d.datallowconn, \
+                         pg_catalog.pg_encoding_to_char(d.encoding), d.datcollate, d.datctype \
+                         FROM pg_catalog.pg_database d WHERE d.datname = '{q}'"
+                    ),
+                )?
+                .into_iter()
+                .next();
+                let Some(r) = row else {
+                    return Err(format!("找不到数据库「{db}」"));
+                };
+                let owners = pg_rows(
+                    &mk,
+                    "SELECT rolname FROM pg_catalog.pg_roles ORDER BY rolname",
+                )?
+                .into_iter()
+                .filter_map(|x| x.into_iter().next())
+                .collect();
+                Ok(DbProps {
+                    engine: "PostgreSQL",
+                    supports_edit: true,
+                    can_rename: true,
+                    name: db.clone(),
+                    owner: r.get(1).cloned().unwrap_or_default(),
+                    comment: r.get(2).cloned().unwrap_or_default(),
+                    conn_limit: r.get(3).cloned().unwrap_or_default(),
+                    allow_conn: r.get(4).map(|v| v == "t").unwrap_or(true),
+                    charset: r.get(5).cloned().unwrap_or_default(),
+                    collation: r.get(6).cloned().unwrap_or_default(),
+                    ctype: r.get(7).cloned().unwrap_or_default(),
+                    read_only_flag: false,
+                    recovery: String::new(),
+                    compat: String::new(),
+                    state: String::new(),
+                    owners,
+                    charsets: Vec::new(),
+                    collations: Vec::new(),
+                    recoveries: Vec::new(),
+                    states: Vec::new(),
+                    compats: Vec::new(),
+                    facts: Vec::new(),
+                })
+            }
+            Target::MySql { conn, db, .. } => {
+                let q = db.replace('\'', "''");
+                let row = mysql_rows(
+                    conn,
+                    "",
+                    &format!(
+                        "SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME \
+                         FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '{q}'"
+                    ),
+                )?
+                .into_iter()
+                .next();
+                let Some(r) = row else {
+                    return Err(format!("找不到数据库「{db}」"));
+                };
+                let charsets = mysql_rows(conn, "", "SHOW CHARACTER SET")?
+                    .into_iter()
+                    .filter_map(|x| x.into_iter().next())
+                    .collect();
+                let cur_cs = r.get(0).cloned().unwrap_or_default();
+                let collations = mysql_rows(
+                    conn,
+                    "",
+                    &format!("SHOW COLLATION WHERE `Charset` = '{}'", cur_cs.replace('\'', "''")),
+                )?
+                    .into_iter()
+                    .filter_map(|x| x.into_iter().next())
+                    .collect();
+                Ok(DbProps {
+                    engine: "MySQL",
+                    supports_edit: true,
+                    can_rename: false, // MySQL 无 ALTER DATABASE RENAME
+                    name: db.clone(),
+                    charset: cur_cs,
+                    collation: r.get(1).cloned().unwrap_or_default(),
+                    collations,
+                    charsets,
+                    owners: Vec::new(),
+                    recovery: String::new(),
+                    compat: String::new(),
+                    state: String::new(),
+                    owner: String::new(),
+                    comment: String::new(),
+                    conn_limit: String::new(),
+                    allow_conn: true,
+                    ctype: String::new(),
+                    read_only_flag: false,
+                    recoveries: Vec::new(),
+                    states: Vec::new(),
+                    compats: Vec::new(),
+                    facts: Vec::new(),
+                })
+            }
+            Target::SqlServer { conn, db, .. } => {
+                let q = db.replace('\'', "''");
+                let row = mssql_rows(
+                    conn,
+                    &format!(
+                        "SELECT collation_name, state_desc, recovery_model_desc, \
+                         compatibility_level, \
+                         CASE WHEN is_read_only = 1 THEN 'READ_ONLY' ELSE 'READ_WRITE' END \
+                         FROM sys.databases WHERE name = '{q}'"
+                    ),
+                )?
+                .into_iter()
+                .next();
+                let Some(r) = row else {
+                    return Err(format!("找不到数据库「{db}」"));
+                };
+                // 兼容级别候选：从当前实例版本推一档上下，兜底给常见级别。
+                let cur_compat: u32 =
+                    r.get(3).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+                let mut compats: Vec<String> =
+                    [110u32, 120, 130, 140, 150, 160].iter().map(|n| n.to_string()).collect();
+                if cur_compat > 0 {
+                    let c = cur_compat.to_string();
+                    if !compats.contains(&c) {
+                        compats.push(c.clone());
+                        compats.sort();
+                    }
+                }
+                Ok(DbProps {
+                    engine: "SQL Server",
+                    supports_edit: true,
+                    can_rename: true,
+                    name: db.clone(),
+                    collation: r.get(0).cloned().unwrap_or_default(), // 只读
+                    state: r.get(1).cloned().unwrap_or_default(),
+                    recovery: r.get(2).cloned().unwrap_or_default(),
+                    compat: r.get(3).cloned().unwrap_or_default(),
+                    read_only_flag: r.get(4).map(|v| v == "READ_ONLY").unwrap_or(false),
+                    states: vec![
+                        "ONLINE".into(),
+                        "OFFLINE".into(),
+                        "READ_ONLY".into(),
+                        "READ_WRITE".into(),
+                    ],
+                    recoveries: vec!["SIMPLE".into(), "FULL".into(), "BULK_LOGGED".into()],
+                    compats,
+                    owners: Vec::new(),
+                    charsets: Vec::new(),
+                    collations: Vec::new(),
+                    owner: String::new(),
+                    comment: String::new(),
+                    conn_limit: String::new(),
+                    allow_conn: true,
+                    charset: String::new(),
+                    ctype: String::new(),
+                    facts: Vec::new(),
+                })
+            }
+            // 不支持改库属性的引擎：读侧也如实给出只读说明，不放假可改项。
+            other => {
+                let label = other.engine_label();
+                let reason = match other {
+                    Target::Sqlite { .. } => "SQLite 的一个库就是一个文件，没有服务器级改库属性",
+                    Target::Access { .. } => "Access 连接为只读，不支持修改数据库",
+                    Target::Mongo { .. } => "MongoDB 的数据库没有可修改的属性",
+                    Target::ClickHouse { .. } => "ClickHouse 的 ALTER DATABASE 仅用于 Replicated 引擎内部元数据，无可编辑库属性",
+                    Target::Snowflake { .. } => "daro 对 Snowflake 连接禁用写操作，不提供修改数据库",
+                    Target::Oracle { .. } => "Oracle 的一个连接就是一个服务，改库需 DBA 可插拔库权限，客户端不提供",
+                    _ => "该引擎不支持修改数据库属性",
+                };
+                Ok(DbProps {
+                    engine: label,
+                    supports_edit: false,
+                    can_rename: false,
+                    name: other.db_name().to_string(),
+                    facts: vec![("说明".to_string(), reason.to_string())],
+                    ..Default::default()
+                })
+            }
+        }
+    }
+
+    /// 提交编辑：只发用户真正改动的部分（`None` 跳过），全部改动包在客户端
+    /// 校验后逐条下发。改名 / 状态类走 `master`（SQL Server）或维护库（PG），
+    /// 避免「正连在目标库上」被服务端挡下。
+    pub fn alter_database(&self, edit: &DbEdit) -> Result<(), String> {
+        self.ensure()?;
+        match self {
+            Target::Pg { conn, params, db, .. } => {
+                let maint = params.for_db("postgres");
+                let mk = pg_driver::key(conn, "postgres");
+                pg_driver::ensure(&mk, &maint)?;
+                let q = self.quote(db);
+                // 先做非改名项，最后改名——改名后原标识符即失效。
+                if let Some(owner) = &edit.owner {
+                    let o = self.quote(owner);
+                    pg_exec(&mk, &format!("ALTER DATABASE {q} OWNER TO {o}"))?;
+                }
+                if let Some(comment) = &edit.comment {
+                    let c = lit(comment);
+                    pg_exec(&mk, &format!("COMMENT ON DATABASE {q} IS {c}"))?;
+                }
+                if let Some(limit) = &edit.conn_limit {
+                    let n = limit.trim();
+                    if n != "-1" && !n.chars().all(|c| c.is_ascii_digit()) {
+                        return Err("连接上限只能是不小于 -1 的整数".to_string());
+                    }
+                    pg_exec(&mk, &format!("ALTER DATABASE {q} SET CONNECTION LIMIT {n}"))?;
+                }
+                if let Some(allow) = edit.allow_conn {
+                    let v = if allow { "true" } else { "false" };
+                    pg_exec(&mk, &format!("ALTER DATABASE {q} SET ALLOW_CONNECTIONS {v}"))?;
+                }
+                if let Some(new) = &edit.name {
+                    let nq = self.quote(new);
+                    pg_exec(&mk, &format!("ALTER DATABASE {q} RENAME TO {nq}"))?;
+                }
+                Ok(())
+            }
+            Target::MySql { conn, db, .. } => {
+                let q = self.quote(db);
+                // MySQL 只改字符集 / 排序规则；改名不支持（已在 can_rename 标出）。
+                if edit.name.as_deref().is_some_and(|n| n != db) {
+                    return Err("MySQL / MariaDB 不支持通过 ALTER DATABASE 改名".to_string());
+                }
+                if edit.charset.is_some() || edit.collation.is_some() {
+                    let mut sql = format!("ALTER DATABASE {q}");
+                    if let Some(cs) = &edit.charset {
+                        let cs = ident_word(cs)?;
+                        sql.push_str(&format!(" CHARACTER SET {cs}"));
+                    }
+                    if let Some(col) = &edit.collation {
+                        let col = ident_word(col)?;
+                        sql.push_str(&format!(" COLLATE {col}"));
+                    }
+                    mysql_exec(conn, "", &sql)?;
+                }
+                Ok(())
+            }
+            Target::SqlServer { conn, db, .. } => {
+                // 改名 / 状态需独占，统一从 master 发起。
+                let q = self.quote(db);
+                if let Some(rec) = &edit.recovery {
+                    let r = ident_word(rec)?;
+                    mssql_exec(conn, &format!("USE master; ALTER DATABASE {q} SET RECOVERY {r}"))?;
+                }
+                if let Some(compat) = &edit.compat {
+                    if !compat.chars().all(|c| c.is_ascii_digit()) {
+                        return Err("兼容级别只能为数字".to_string());
+                    }
+                    mssql_exec(
+                        conn,
+                        &format!("USE master; ALTER DATABASE {q} SET COMPATIBILITY_LEVEL = {compat}"),
+                    )?;
+                }
+                if let Some(st) = &edit.state {
+                    let s = match st.as_str() {
+                        "ONLINE" => "ONLINE".to_string(),
+                        "OFFLINE" => "OFFLINE".to_string(),
+                        "READ_ONLY" => "READ_ONLY".to_string(),
+                        "READ_WRITE" => "READ_WRITE".to_string(),
+                        _ => return Err(format!("未知的状态「{st}」")),
+                    };
+                    mssql_exec(conn, &format!("USE master; ALTER DATABASE {q} SET {s}"))?;
+                }
+                if let Some(new) = &edit.name {
+                    let nq = self.quote(new);
+                    mssql_exec(conn, &format!("USE master; ALTER DATABASE {q} MODIFY NAME = {nq}"))?;
+                }
+                Ok(())
+            }
+            other => Err(non_editable_msg(other.engine_label())),
+        }
+    }
+
     /// 系统模式名单：PG 的 `public` / `information_schema` / `pg_*` 系列，
     /// SQL Server 的 `dbo` / `sys` / `INFORMATION_SCHEMA` / 固定数据库角色。
     /// 「删除模式」菜单据此置灰，[Self::drop_schema] 里再拦一道。
@@ -1519,10 +1845,125 @@ pub fn probe(conn: &Connection) -> Result<(), String> {
     }
 }
 
+/// 编辑数据库对话框的「当前属性 + 下拉候选 + 只读事实 + 能力位」。
+/// 未涉及的引擎对应字段留空；`supports_edit=false` 时只有 `facts` 有内容。
+#[derive(Default, Clone, Debug)]
+pub struct DbProps {
+    pub engine: &'static str,
+    /// 该引擎是否真支持通过 ALTER DATABASE 修改属性。false → 只读说明框。
+    pub supports_edit: bool,
+    /// 是否支持改名（PG / SQL Server 支持，MySQL 不支持）。
+    pub can_rename: bool,
+    pub name: String,
+    // 可编辑字段当前值
+    pub owner: String,      // PG
+    pub comment: String,    // PG
+    pub conn_limit: String, // PG，"-1" = 不限
+    pub allow_conn: bool,   // PG
+    pub charset: String,    // MySQL 默认字符集 / PG 编码（只读）
+    pub collation: String,  // MySQL 默认排序规则 / SQL Server 排序规则（后者只读）
+    pub ctype: String,      // PG 字符分类（只读）
+    pub recovery: String,   // SQL Server 恢复模型
+    pub compat: String,     // SQL Server 兼容级别
+    pub state: String,      // SQL Server 状态
+    pub read_only_flag: bool,
+    // 下拉候选
+    pub owners: Vec<String>,
+    pub charsets: Vec<String>,
+    pub collations: Vec<String>,
+    pub recoveries: Vec<String>,
+    pub states: Vec<String>,
+    pub compats: Vec<String>,
+    /// 只读事实（标签, 值）；不支持编辑的引擎用它给说明框正文。
+    pub facts: Vec<(String, String)>,
+}
+
+/// 用户提交的可改字段；`None` 表示未改动、跳过。
+#[derive(Default, Clone, Debug)]
+pub struct DbEdit {
+    pub name: Option<String>,
+    pub owner: Option<String>,
+    pub comment: Option<String>,
+    pub conn_limit: Option<String>,
+    pub allow_conn: Option<bool>,
+    pub charset: Option<String>,
+    pub collation: Option<String>,
+    pub recovery: Option<String>,
+    pub compat: Option<String>,
+    pub state: Option<String>,
+}
+
+/// 执行一条 SELECT / SHOW，取回行（列文本值）。
+fn pg_rows(key: &str, sql: &str) -> Result<Vec<Vec<String>>, String> {
+    Ok(pg_driver::execute_stmt(key, sql, 5000)?.select.map(|s| s.rows).unwrap_or_default())
+}
+fn mysql_rows(key: &str, db: &str, sql: &str) -> Result<Vec<Vec<String>>, String> {
+    Ok(mysql_driver::execute_stmt(key, db, sql, 5000)?.select.map(|s| s.rows).unwrap_or_default())
+}
+fn mssql_rows(key: &str, sql: &str) -> Result<Vec<Vec<String>>, String> {
+    Ok(sqlserver_driver::execute_stmt(key, sql, 5000)?.select.map(|s| s.rows).unwrap_or_default())
+}
+
+/// 执行一条写 / DDL，丢弃结果，只保留错误。
+fn pg_exec(key: &str, sql: &str) -> Result<(), String> {
+    pg_driver::execute_stmt(key, sql, 0).map(|_| ())
+}
+fn mysql_exec(key: &str, db: &str, sql: &str) -> Result<(), String> {
+    mysql_driver::execute_stmt(key, db, sql, 0).map(|_| ())
+}
+fn mssql_exec(key: &str, sql: &str) -> Result<(), String> {
+    sqlserver_driver::execute_stmt(key, sql, 0).map(|_| ())
+}
+
+/// 把自由文本（注释）包成单引号 SQL 字面量，内部 `'` 双写。
+fn lit(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// 校验来自候选列表的标识符 token（字符集 / 排序规则 / 恢复模型）：仅允许
+/// 字母数字下划线，挡掉任何拼接注入。
+fn ident_word(s: &str) -> Result<String, String> {
+    let t = s.trim();
+    if !t.is_empty() && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        Ok(t.to_string())
+    } else {
+        Err(format!("非法取值「{s}」"))
+    }
+}
+
+fn non_editable_msg(engine: &str) -> String {
+    format!("该引擎不支持修改数据库属性（详见「编辑数据库」说明）：{engine}")
+}
+
+#[cfg(test)]
+mod tests_db_edit {
+    use super::*;
+
+    #[test]
+    fn lit_doubles_single_quotes() {
+        assert_eq!(lit("it's"), "'it''s'");
+        assert_eq!(lit("plain"), "'plain'");
+    }
+
+    #[test]
+    fn ident_word_rejects_injection() {
+        assert_eq!(ident_word("utf8mb4").unwrap(), "utf8mb4");
+        assert_eq!(ident_word("BULK_LOGGED").unwrap(), "BULK_LOGGED");
+        assert!(ident_word("utf8; DROP TABLE x").is_err());
+        assert!(ident_word("").is_err());
+        assert!(ident_word("a b").is_err());
+    }
+
+    #[test]
+    fn db_edit_defaults_all_none() {
+        let e = DbEdit::default();
+        assert!(e.name.is_none() && e.charset.is_none() && e.allow_conn.is_none());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
     /// 数据写回只读与「DDL 只读」是两个正交谓词：
     /// ClickHouse 写回受限但仍可下发建表 DDL；Mongo / Access / Snowflake 连 DDL 都不行；
     /// 普通可写引擎两个都放行。

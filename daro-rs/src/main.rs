@@ -64,6 +64,7 @@ mod theme_dialog;
 mod extensions_dialog;
 mod db_extensions_dialog;
 mod column_dialog;
+mod db_edit_dialog;
 mod designer_input;
 use designer_input::{DesignGridInput, DesignTypeMenu};
 mod designer_rows;
@@ -10893,6 +10894,129 @@ impl DaroApp {
             }
             Err(e) => {
                 open_confirm(cx.entity(), dark, "新建数据库失败", e, |_| {}, cx);
+            }
+        }
+    }
+
+    /// 右键「编辑数据库」：后台读回当前库属性 + 候选，再开编辑对话框。
+    /// 演示连接 / 没有真驱动落点的连接直接开只读说明框，不空跑。
+    pub(crate) fn open_edit_database(&mut self, c: usize, d: usize, cx: &mut Context<Self>) {
+        let Some(conn) = self.conns.get(c).cloned() else { return };
+        let Some(db) = catalog::databases(&conn).get(d).copied().map(String::from) else {
+            return;
+        };
+        let dark = self.dark;
+        let conn_name = conn.name.clone();
+        let parent = cx.entity().clone();
+        let Some(target) = backend::Target::of(&conn, &db, "") else {
+            let reason = if conn.demo {
+                "演示连接不支持编辑数据库".to_string()
+            } else {
+                format!("{} 不支持通过客户端编辑数据库属性", conn.kind.label())
+            };
+            let props = backend::DbProps {
+                engine: conn.kind.label(),
+                supports_edit: false,
+                name: db,
+                facts: vec![("说明".to_string(), reason)],
+                ..Default::default()
+            };
+            db_edit_dialog::open_db_edit(parent, dark, conn_name, props, |_, _, _| {}, cx);
+            return;
+        };
+        let ent = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { target.db_props() })
+                .await;
+            if let Some(e) = ent.upgrade() {
+                e.update(cx, |app, cx| {
+                    app.after_db_props(parent, dark, conn_name, res, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// 读属性回执：成功开编辑框（确定时提交 ALTER），失败弹错误。
+    fn after_db_props(
+        &mut self,
+        parent: Entity<Self>,
+        dark: bool,
+        conn_name: String,
+        res: Result<backend::DbProps, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let props = match res {
+            Ok(p) => p,
+            Err(e) => {
+                open_confirm(cx.entity(), dark, "读取数据库属性失败", e, |_| {}, cx);
+                return;
+            }
+        };
+        let db_name = props.name.clone();
+        let submit_conn = conn_name.clone();
+        let submit_db = db_name.clone();
+        db_edit_dialog::open_db_edit(
+            parent,
+            dark,
+            conn_name,
+            props,
+            move |app, cx, edit| {
+                app.begin_edit_database(submit_conn.clone(), submit_db.clone(), edit, cx);
+            },
+            cx,
+        );
+    }
+
+    /// 提交编辑：后台执行 ALTER，回执刷新目录。改名后让库清单重查，旧库名自然消失。
+    pub(crate) fn begin_edit_database(
+        &mut self,
+        conn_name: String,
+        db: String,
+        edit: backend::DbEdit,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conn) = self.conns.iter().find(|c| c.name == conn_name).cloned() else {
+            return;
+        };
+        let Some(target) = backend::Target::of(&conn, &db, "") else {
+            return;
+        };
+        let ent = cx.entity().downgrade();
+        let dark = self.dark;
+        cx.spawn(async move |_, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { target.alter_database(&edit) })
+                .await;
+            if let Some(e) = ent.upgrade() {
+                e.update(cx, |app, cx| app.after_edit_database(&conn_name, res, dark, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// ALTER 回执：成功失效目录 + 重查库清单，失败弹错误。
+    fn after_edit_database(
+        &mut self,
+        conn_name: &str,
+        res: Result<(), String>,
+        dark: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match res {
+            Ok(()) => {
+                catalog::invalidate();
+                if let Some(conn) = self.conns.iter().find(|c| c.name == conn_name) {
+                    let _ = catalog::databases(conn);
+                }
+                cx.notify();
+                open_notice(dark, "编辑数据库", "已更新数据库".to_string(), cx);
+            }
+            Err(e) => {
+                open_confirm(cx.entity(), dark, "编辑数据库失败", e, |_| {}, cx);
             }
         }
     }
@@ -50736,7 +50860,14 @@ fn db_menu(
     }
     menu = menu.separator();
     menu = menu
-        .item(todo_item("编辑数据库..."))
+        .item(mi("编辑数据库...").on_click({
+            let target = me.clone();
+            move |_, _, cx| {
+                target.update(cx, |app, cx| {
+                    app.open_edit_database(c, d, cx);
+                });
+            }
+        }))
         .item(mi("新建数据库...").on_click({
             let target = me.clone();
             let c = c;
@@ -64424,6 +64555,20 @@ mod tree_menu_tests {
     use gpui_kit::test::TestWindowExt;
 
     use core::prelude::v1::test;
+
+    /// 「编辑数据库」不再是灰态占位：演示连接点它会开出一个只读「数据库信息」框
+    /// （窗口数 +1），证明菜单项已接真入口、走对话框路径。
+    #[gpui_kit::test]
+    fn edit_database_menu_item_opens_dialog(cx: &mut TestAppContext) {
+        isolate_store("dbedit");
+        let (_handle, app) = open_app(cx);
+        let before = cx.windows().len();
+        app.update(cx, |a, cx| a.open_edit_database(0, 0, cx));
+        assert!(
+            cx.windows().len() > before,
+            "点击「编辑数据库」应打开对话框窗口（演示连接→只读信息框）"
+        );
+    }
 
     /// 演示连接：引擎有真驱动，但这条连接只给假数据。
     ///
