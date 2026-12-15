@@ -12592,6 +12592,59 @@ impl DaroApp {
         .detach();
     }
 
+    /// 库级维护能不能真点：真实可写连接 + 该引擎有对等命令（仅 PG）。
+    fn maint_db_available(&self, c: usize, d: usize, m: table_ops::Maint) -> bool {
+        let Some(conn) = self.conns.get(c) else {
+            return false;
+        };
+        if !backend::is_real_conn(conn) || backend::is_read_only(conn.kind) {
+            return false;
+        }
+        let Some(db) = catalog::databases(conn).get(d).copied() else {
+            return false;
+        };
+        backend::Target::of(conn, db, "")
+            .is_some_and(|tg| table_ops::maint_db_statement(&tg, m).is_some())
+    }
+
+    /// 执行一条库级维护命令：非破坏、不改目录，跑完给完成 / 失败回执。
+    fn ask_maintenance_db(
+        &mut self,
+        c: usize,
+        d: usize,
+        m: table_ops::Maint,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conn) = self.conns.get(c).cloned() else {
+            return;
+        };
+        let Some(db) = catalog::databases(&conn).get(d).copied().map(String::from) else {
+            return;
+        };
+        let Some(tg) = backend::Target::of(&conn, &db, "") else {
+            return;
+        };
+        let Some(stmt) = table_ops::maint_db_statement(&tg, m) else {
+            return;
+        };
+        let ent = cx.entity().downgrade();
+        let dark = self.dark;
+        cx.spawn(async move |_, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { tg.execute(&stmt, 1) })
+                .await;
+            if let Some(e) = ent.upgrade() {
+                e.update(cx, |app, cx| match res {
+                    Ok(_) => open_notice(dark, "维护", format!("已完成：{label}「{db}」"), cx),
+                    Err(err) => open_confirm(cx.entity(), dark, "维护失败", err, |_| {}, cx),
+                });
+            }
+        })
+        .detach();
+    }
+
     /// 例程菜单能不能真点：演示连接 / 没接驱动的引擎不给假入口；
     /// 删除还要求引擎可写（Snowflake / ClickHouse 只能看）。
     fn routine_op_available(&self, act: Act, write: bool) -> bool {
@@ -48897,6 +48950,24 @@ fn maint_item(
     })
 }
 
+/// 库级「维护 ▸」项：仅 PG 有对等命令且连接可写时真点，否则置灰。
+fn maint_db_item(
+    me: &Entity<DaroApp>,
+    c: usize,
+    d: usize,
+    m: table_ops::Maint,
+    label: &'static str,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenuItem {
+    if !me.read(cx).maint_db_available(c, d, m) {
+        return todo_item(label);
+    }
+    let target = me.clone();
+    mi(label).on_click(move |_, _, cx| {
+        target.update(cx, |app, cx| app.ask_maintenance_db(c, d, m, label, cx));
+    })
+}
+
 /// 函数对象的「删除 / 运行」：真连接且有目录通路才可点；只读引擎的运行仍
 /// 可点（SQL 查询页是真实链路），删除保持灰。
 fn routine_op_item(
@@ -51170,14 +51241,21 @@ fn db_menu(
         }))
     });
     menu = if is_pg {
-        // PG 实测：允许（库已允许连接所以是灰的）/ 不允许 / 分析数据库 /
-        // 真空数据库▸（六个变体）/ 重建数据库索引。都是真实写库动作，
-        // 驱动层落地前统一置灰。
-        menu.submenu("维护", window, cx, |sub, window, cx| {
+        // PG 维护：分析数据库 / 重建数据库索引走原生命令（真点，后台执行 + 回执）；
+        // 允许 / 不允许 / 真空数据库▸ 六个变体仍是真实写库动作，驱动层落地前置灰。
+        let me_m = me.clone();
+        menu.submenu("维护", window, cx, move |sub, window, cx| {
             sub.item(todo_item("允许"))
                 .item(todo_item("不允许"))
                 .separator()
-                .item(todo_item("分析数据库"))
+                .item(maint_db_item(
+                    &me_m,
+                    c,
+                    d,
+                    table_ops::Maint::Analyze,
+                    "分析数据库",
+                    cx,
+                ))
                 .submenu("真空数据库", window, cx, |v, _, _| {
                     v.item(todo_item("真空"))
                         .item(todo_item("真空分析"))
@@ -51186,7 +51264,14 @@ fn db_menu(
                         .item(todo_item("真空冻结"))
                         .item(todo_item("真空冻结分析"))
                 })
-                .item(todo_item("重建数据库索引"))
+                .item(maint_db_item(
+                    &me_m,
+                    c,
+                    d,
+                    table_ops::Maint::Reindex,
+                    "重建数据库索引",
+                    cx,
+                ))
         })
     } else {
         // 非 PG 的维护子菜单没有实测样本（打开那些连接要真连库），先按备份/还原占位。

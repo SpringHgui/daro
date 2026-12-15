@@ -221,6 +221,19 @@ pub fn maint_statement(tg: &Target, m: Maint, table: &str) -> Option<String> {
     }
 }
 
+/// 库级维护语句。菜单只在 PostgreSQL 出现「维护 ▸」，这里也只给 PG 对等命令：
+/// 分析整库用无参 `ANALYZE`（跑在当前库连接上），重建整库索引用
+/// `REINDEX DATABASE <db>`。其余引擎返回 `None`（不会出现该项 / 置灰）。
+pub fn maint_db_statement(tg: &Target, m: Maint) -> Option<String> {
+    match (m, tg.kind()) {
+        (Maint::Analyze, DbKind::PostgreSql) => Some("ANALYZE;".to_string()),
+        (Maint::Reindex, DbKind::PostgreSql) => {
+            Some(format!("REINDEX DATABASE {}", tg.quote(tg.db_name())))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,6 +281,25 @@ mod tests {
         // 只读 / 无索引概念引擎一律 None
         assert_eq!(
             maint_statement(&target(DbKind::MongoDb, "shop", ""), Maint::Analyze, "orders"),
+            None
+        );
+    }
+
+    #[test]
+    fn db_maintenance_statements() {
+        let pg = target(DbKind::PostgreSql, "shop", "crm");
+        assert_eq!(maint_db_statement(&pg, Maint::Analyze), Some("ANALYZE;".to_string()));
+        assert_eq!(
+            maint_db_statement(&pg, Maint::Reindex),
+            Some(r#"REINDEX DATABASE "shop""#.to_string())
+        );
+        // 仅 PG：其余引擎库级维护返回 None
+        assert_eq!(
+            maint_db_statement(&target(DbKind::MySql, "shop", ""), Maint::Analyze),
+            None
+        );
+        assert_eq!(
+            maint_db_statement(&target(DbKind::SqlServer, "shop", "dbo"), Maint::Reindex),
             None
         );
     }
