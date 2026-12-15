@@ -12539,6 +12539,59 @@ impl DaroApp {
         self.table_ops.push(job);
     }
 
+    /// 表级维护能不能真点：真实可写连接 + 该引擎有对等的原生命令（MySQL 没有
+    /// REINDEX 就返回 false）。只读引擎 / 演示连接一律 false。
+    fn maint_available(&self, act: Act, m: table_ops::Maint) -> bool {
+        let Some((conn_name, db, schema, _cat, table)) = self.object_ref(act) else {
+            return false;
+        };
+        let Some(conn) = self.conns.iter().find(|c| c.name == conn_name) else {
+            return false;
+        };
+        if !backend::is_real_conn(conn) || backend::is_read_only(conn.kind) {
+            return false;
+        }
+        backend::Target::of(conn, &db, &schema)
+            .is_some_and(|tg| table_ops::maint_statement(&tg, m, &table).is_some())
+    }
+
+    /// 执行一条表级维护命令：非破坏、不改目录，跑完给完成 / 失败回执。
+    fn ask_maintenance(&mut self, act: Act, m: table_ops::Maint, cx: &mut Context<Self>) {
+        let Some((conn_name, db, schema, _cat, table)) = self.object_ref(act) else {
+            return;
+        };
+        let Some(conn) = self.conns.iter().find(|c| c.name == conn_name).cloned() else {
+            return;
+        };
+        let Some(tg) = backend::Target::of(&conn, &db, &schema) else {
+            return;
+        };
+        let Some(stmt) = table_ops::maint_statement(&tg, m, &table) else {
+            return;
+        };
+        let ent = cx.entity().downgrade();
+        let dark = self.dark;
+        let label = m.label();
+        let obj = table.clone();
+        cx.spawn(async move |_, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { tg.execute(&stmt, 1) })
+                .await;
+            if let Some(e) = ent.upgrade() {
+                e.update(cx, |app, cx| match res {
+                    Ok(_) => {
+                        open_notice(dark, "维护", format!("已完成：{label}「{obj}」"), cx)
+                    }
+                    Err(err) => {
+                        open_confirm(cx.entity(), dark, "维护失败", err, |_| {}, cx)
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     /// 例程菜单能不能真点：演示连接 / 没接驱动的引擎不给假入口；
     /// 删除还要求引擎可写（Snowflake / ClickHouse 只能看）。
     fn routine_op_available(&self, act: Act, write: bool) -> bool {
@@ -48826,6 +48879,24 @@ fn table_ddl_item(
     })
 }
 
+/// 表级「维护 ▸」项：真点前提是该引擎有对等原生命令且连接可写；否则置灰，
+/// 不留「点了没反应」的假入口（MySQL 的重建索引就仍灰）。
+fn maint_item(
+    me: &Entity<DaroApp>,
+    act: Act,
+    m: table_ops::Maint,
+    label: &'static str,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenuItem {
+    if !me.read(cx).maint_available(act, m) {
+        return todo_item(label);
+    }
+    let target = me.clone();
+    mi(label).on_click(move |_, _, cx| {
+        target.update(cx, |app, cx| app.ask_maintenance(act, m, cx));
+    })
+}
+
 /// 函数对象的「删除 / 运行」：真连接且有目录通路才可点；只读引擎的运行仍
 /// 可点（SQL 查询页是真实链路），删除保持灰。
 fn routine_op_item(
@@ -51613,8 +51684,10 @@ fn obj_menu(
                 me_struct.update(cx, |app, cx| app.open_sql_dump_for(act, false, cx));
             }))
         });
-        menu = menu.submenu("维护", window, cx, |sub, window, cx| {
-            sub.item(todo_item("分析表..."))
+        let me_m = me.clone();
+        let act_m = act;
+        menu = menu.submenu("维护", window, cx, move |sub, window, cx| {
+            sub.item(maint_item(&me_m, act_m, table_ops::Maint::Analyze, "分析表...", cx))
                 .submenu("真空表", window, cx, |v, _, _| {
                     v.item(todo_item("真空..."))
                         .item(todo_item("真空分析..."))
@@ -51623,7 +51696,7 @@ fn obj_menu(
                         .item(todo_item("真空冻结..."))
                         .item(todo_item("真空冻结分析..."))
                 })
-                .item(todo_item("重建表索引..."))
+                .item(maint_item(&me_m, act_m, table_ops::Maint::Reindex, "重建表索引...", cx))
         });
     } else if k == 1 {
         // 视图对象菜单逐项照参考界面实测：打开 / 设计 / 新建 / 删除 / 重命名 /

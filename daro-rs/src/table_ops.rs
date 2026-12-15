@@ -178,6 +178,49 @@ fn sql_lit(s: &str) -> String {
     s.replace('\'', "''")
 }
 
+/// 维护动作：分析统计信息 / 重建索引。只列「有正确原生命令」的组合，做不了的
+/// 引擎由 [maint_statement] 返回 `None`，菜单据此置灰——不用 `OPTIMIZE` 冒充
+/// MySQL 的 REINDEX，也不给不支持的引擎摆点了报错的入口。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Maint {
+    Analyze,
+    Reindex,
+}
+
+impl Maint {
+    pub fn label(self) -> &'static str {
+        match self {
+            Maint::Analyze => "分析表",
+            Maint::Reindex => "重建表索引",
+        }
+    }
+}
+
+/// 拼出该引擎下这条表级维护语句；无对等原生命令时返回 `None`（菜单置灰）。
+pub fn maint_statement(tg: &Target, m: Maint, table: &str) -> Option<String> {
+    let name = tg.qualified_table(table);
+    // SQL Server 的维护命令只认当前库内的 `schema.table` 两段名（带库名会报错），
+    // 不能用 qualified_table 的三段名。
+    let two_part = format!("{}{}", tg.qualified_prefix(), tg.quote(table));
+    match (m, tg.kind()) {
+        (Maint::Analyze, DbKind::PostgreSql) | (Maint::Analyze, DbKind::SQLite) => {
+            Some(format!("ANALYZE {name}"))
+        }
+        (Maint::Analyze, DbKind::MySql) | (Maint::Analyze, DbKind::MariaDb) => {
+            Some(format!("ANALYZE TABLE {name}"))
+        }
+        // SQL Server 无 ANALYZE：UPDATE STATISTICS 是等价的统计信息更新
+        (Maint::Analyze, DbKind::SqlServer) => Some(format!("UPDATE STATISTICS {two_part}")),
+        (Maint::Reindex, DbKind::PostgreSql) => Some(format!("REINDEX TABLE {name}")),
+        (Maint::Reindex, DbKind::SQLite) => Some(format!("REINDEX {name}")),
+        (Maint::Reindex, DbKind::SqlServer) => {
+            Some(format!("ALTER INDEX ALL ON {two_part} REBUILD"))
+        }
+        // MySQL / MariaDB 无 REINDEX TABLE 语义，其余引擎无独立索引重建 → None 置灰
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,6 +229,47 @@ mod tests {
     fn target(kind: DbKind, db: &str, schema: &str) -> Target {
         let conn = Connection::new("t", kind, "h", 0, db, "u", "p", "", true);
         Target::of(&conn, db, schema).expect("真连接要有落点")
+    }
+
+    #[test]
+    fn maintenance_statements_are_engine_specific() {
+        // 分析表
+        assert_eq!(
+            maint_statement(&target(DbKind::PostgreSql, "shop", "crm"), Maint::Analyze, "orders"),
+            Some(r#"ANALYZE "crm"."orders""#.to_string())
+        );
+        assert_eq!(
+            maint_statement(&target(DbKind::MySql, "shop", ""), Maint::Analyze, "orders"),
+            Some("ANALYZE TABLE `shop`.`orders`".to_string())
+        );
+        assert_eq!(
+            maint_statement(&target(DbKind::SQLite, "main", ""), Maint::Analyze, "orders"),
+            Some(r#"ANALYZE "main"."orders""#.to_string())
+        );
+        assert_eq!(
+            maint_statement(&target(DbKind::SqlServer, "shop", "dbo"), Maint::Analyze, "orders"),
+            Some("UPDATE STATISTICS [dbo].[orders]".to_string())
+        );
+        // 重建表索引
+        assert_eq!(
+            maint_statement(&target(DbKind::PostgreSql, "shop", "crm"), Maint::Reindex, "orders"),
+            Some(r#"REINDEX TABLE "crm"."orders""#.to_string())
+        );
+        assert_eq!(
+            maint_statement(&target(DbKind::SQLite, "main", ""), Maint::Reindex, "orders"),
+            Some(r#"REINDEX "main"."orders""#.to_string())
+        );
+        assert_eq!(
+            maint_statement(&target(DbKind::SqlServer, "shop", "dbo"), Maint::Reindex, "orders"),
+            Some("ALTER INDEX ALL ON [dbo].[orders] REBUILD".to_string())
+        );
+        // MySQL 没有对等的 REINDEX TABLE → None，菜单据此置灰（不拿 OPTIMIZE 冒充）
+        assert_eq!(maint_statement(&target(DbKind::MySql, "shop", ""), Maint::Reindex, "orders"), None);
+        // 只读 / 无索引概念引擎一律 None
+        assert_eq!(
+            maint_statement(&target(DbKind::MongoDb, "shop", ""), Maint::Analyze, "orders"),
+            None
+        );
     }
 
     #[test]
