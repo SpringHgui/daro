@@ -1,0 +1,46 @@
+name: daro-rs tests
+
+on:
+  push:
+    paths:
+      - 'daro-rs/**'
+      - '.github/workflows/daro-tests.yml'
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  offline:
+    name: Offline test suite (no DB)
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: daro-rs } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: "daro-rs -> target" }
+      - name: System deps (gpui/winit need these on Linux)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libudev-dev pkg-config libx11-dev libxcursor-dev libxi-dev libxkbcommon-dev mesa-utils libgl1-mesa-dev
+      - run: cargo test --bin daro-rs
+
+  live-db:
+    name: Live DB tests (SQL Server + Oracle)
+    # 真库用例依赖 docker 起容器；跳过则不阻塞主线
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: daro-rs } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: "daro-rs -> target" }
+      - name: System deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libudev-dev pkg-config libx11-dev libxcursor-dev libxi-dev libxkbcommon-dev mesa-utils libgl1-mesa-dev
+      - name: Build test binary (cache)
+        run: cargo test --bin daro-rs --no-run
+      - name: Bring up DBs, seed fixtures, run live cases
+        # 脚本自起容器 + 灌夹具；命中任一 "[xxx] skip" 即以退出码 2 判「未验证」，
+        # 不把「连不上自动跳过」当通过。
+        run: bash scripts/run_live_db_tests.sh

@@ -203,9 +203,9 @@ headless 用例 `cell_viewer_drawer_tabs_collapse_and_close` 覆盖开合、五�
 | 页签条 | `消息 / 摘要 / 结果 1..N`，选中项白底 | ✅ 页签下标改为 0 = 消息、1 = 摘要、i+2 = 结果 i；原「消息 + 结果」两段式升级。2026-11-13：非查询 / 失败语句不占结果页签，`i` 仍是 `outcomes` 下标（可跳号）；整轮无结果集时只剩消息 / 摘要，执行完自动落摘要 |
 | 消息页 | 每条语句三行：SQL、`> OK`（或错误文案）、`> 查询时间: 0.016s`，语句间空行 | ✅ `query_finish` 整份重写日志文本；仍是只读 Textarea（可拖选复制），不做折叠树；多行 Input 默认 `h_auto`，日志 Textarea 显式 `h_full` 才铺满结果面板（2026-11-05 修） |
 | 摘要页统计 | 左列 已处理的查询 / 成功 / 错误；右列 开始时间 / 结束时间 / 运行时间；右缘「仅显示错误」 | ✅ 起止时间取 `GetLocalTime`（`Win32_System_SystemInformation`）；运行时间 = 本轮总耗时；「仅显示错误」过滤下方一览 |
-| 摘要页一览 | 表头 查询 / 消息 / 查询时间 / 获取时间，行内单行截断 | ✅ 查询时间 = 该语句耗时（`0.016s` 口径）；获取时间显示「—」（驱动未拆分执行 / 取数计时，不拿总耗时冒充） |
+| 摘要页一览 | 表头 查询 / 消息 / 查询时间 / 获取时间，行内单行截断 | ✅ 查询时间 = 该语句耗时（`0.016s` 口径）；获取时间已分时：SQLite 在 `fetch_rows_impl` 单独测取行耗时（`SelectPage.fetch_ms`）并显示，未分时的驱动 `fetch_ms=0` 仍留「—」不拿总耗时冒充（2026-12-15 补） |
 | 结果页内层条 | `数据 / 信息` 两个内层页签；右缘 单元格编辑器 / 数据分析 / 导出 / 固定 | ✅ 数据 = 网格；信息 = 左右两列元数据（时间戳 / 查询时间 / 获取时间 · 连接 / 数据库 / 模式），分隔线下方按词法着色显示该结果对应 SQL；导出开两步导出向导（见下节）；单元格编辑器打开与表数据页同一个底部抽屉（结果只读，仅「数据」内层页签挂载）；数据分析 / 固定给「尚未实现」说明窗 |
-| 信息页 | 左列 时间戳 / 查询时间 / 获取时间，右列 连接 / 数据库 / 模式；下方分隔线 + 带语法色的 SQL | ✅ 时间戳取本地起止时间（`YYYY-MM-DD HH:MM:SS`）；查询时间为该语句耗时；获取时间仍为「—」；连接 / 数据库 / 模式取当前连接与选中库；SQL 复用 `sql_highlight::lex_sql` 着色 |
+| 信息页 | 左列 时间戳 / 查询时间 / 获取时间，右列 连接 / 数据库 / 模式；下方分隔线 + 带语法色的 SQL | ✅ 时间戳取本地起止时间（`YYYY-MM-DD HH:MM:SS`）；查询时间为该语句耗时；获取时间 SQLite 已分时显示真值，未分时的驱动仍「—」；连接 / 数据库 / 模式取当前连接与选中库；SQL 复用 `sql_highlight::lex_sql` 着色 |
 | 结果网格底条 | `+ − ✓ ✗` 编辑组（结果只读时不可用）+ 行数 | ✅ 四个图标置灰占位；右侧「共 N 行」「第 R 行」如实显示 |
 
 **验证**：`query_run_select_write_empty` 覆盖「运行 → 自动切到结果 2 → 消息 / 摘要 / 数据 / 信息
@@ -228,8 +228,13 @@ headless 用例 `cell_viewer_drawer_tabs_collapse_and_close` 覆盖开合、五�
 | 结果网格表头 | 两行：列名行 24（白底、12px 半粗、`p.foreground`）+ 类型行 22（亮 `#eeeeee` / 暗底提 6% 白、10.5px 居中、类型色 `#a9b4c8` / `#8fb0d6`）；类型为空显示 `(N/A)`。当前列压深、选区包含列铺浅蓝，两行同口径 |
 | 结果网格体 | 行高 22、行首槽 11（窄空槽，可点选整行）；当前行浅蓝 `accent 14%`、hover 行浅灰，两者可区分；表头 / 体分隔线同数据页口径 |
 
-**未做**：`显示 ▸` 里的「冻结列 / 解除所有冻结列 / 设置列宽 / 设置行高」仍是参考界面的
-菜单占位（真功能未实现），本轮只对齐外观量值，没有引入冻结层或列宽/行高设置。
+**已做（2026-12-15）**：`显示 ▸` 的「冻结列 / 解除所有冻结列 / 设置列宽 / 设置行高 / 缩放」
+不再只是外观对齐，全部落成功能——`OpenTab` 新增 `grid_zoom / grid_row_h / frozen_cols`，
+渲染按缩放换算行高·列宽·字号；冻结列在既有整表横滚网格上叠一层不透明固定层（独立 `fth` /
+`frowgutter` / `fcell` id，竖向随 `offset.y` 同步，`frozen=0` 时逐像素不变零回归）；设置列宽
+写当前列 `col_widths` 覆盖（与拖宽列同一路径），设置行高改基准高；菜单项带勾选 / 禁用态。
+`显示 ▸ 缩放 ▸` 子菜单占位也替换成 50%–200% 六档真档位。验证：`grid_display_tests` 覆盖缩放 /
+行高落点、同格冻结到表头出现固定层、列宽覆盖优先与复位。
 
 **验证**：隔离实例内实测亮色类型行底色 `(238,238,238)`、体竖线 `(220,220,220)`、横线
 22 逻辑像素一档；暗色竖线 `(89,90,90)`、横线 `(166,166,166)`、类型行底色 `(32,33,34)`。
@@ -251,8 +256,56 @@ Ctrl+C 与 TSV 内容。
 | 加行可见 | 「+」追加在整页末尾，长表里多半在视口外：加完把网格滚到新行，否则点「+」看起来像没反应，也看不到绿底与 `*` |
 | 撤销后的落点 | 恢复快照时把当前格 / 选区夹到**显示序**（排序 + 筛选后的行数 + 新增行），不按原始 `data.len()`，筛过的表撤销后不会指到看不见的行 |
 
-**未做**：撤销/重做没有合并连续同类操作（每改一格就是一步，和参考界面的逐格撤销同口径）；
-「应用」失败回滚不做栈内合并，仍以基线刷新为准。
+**已做（2026-12-15）**：撤销栈合并——同一格连续编辑并入一步（`OpenTab::undo_last` 记录
+栈顶那一步只改了哪个格；换格 / 粘贴 / 加行 / 删行 / 撤销 / 重做 / 退回基线都打断合并链），
+一次撤销直落最初原值。「应用」失败：写回前不再提前把当前格跳到表头，失败时原地保留工作集与
+撤销栈（事务原子，无半成品状态），用户可直接重试或撤销。
+**验证**：`grid_undo_coalesces_repeated_same_cell_edit` 覆盖同格两编辑并一步、换格另起一步、
+两步各落点；原有 `grid_undo_redo_steps_and_pending_summary` 仍全绿。
+
+### 网格外观参数持久化（2026-12-15 追加）
+
+「显示 ▸」四个外观项从会话内生效升级为随表布局持久化（只影响本机，绝不写回表结构）：
+
+- `TableLayout` 在 `widths / order` 之外新增 `grid_zoom / grid_row_h / frozen_cols`，
+  均带 `#[serde(default = …)]`：老存档缺字段回落 1.0 / `T_ROW_H` / 0，反序列化不炸。
+- 两个既有写盘点带全五项：`set_column_order`（重排）与 `grid_persist_layout`（拖宽收尾），
+  互相不会把对方的字段冲成默认。
+- 新增统一落点 `persist_grid_display(ix)`：缩放 / 行高 / 冻结 / 列宽六个 setter 一律走它写缓存
+  + 落盘——顺带修好「菜单改列宽此前只改页签、不进 `table_layouts`」的暗漏（之前仅拖拽持久化）。
+- 开表命中布局缓存处把五项一起回填到页签。
+
+**验证**：`grid_display_params_persist_across_reopen`（设四项 → `close_tab` → 重开同表断言
+全数恢复）、`table_layout_legacy_json_falls_back_to_defaults`（旧 JSON 缺字段回落默认）。
+
+### 外部 / 分区表：编辑反查回填 + 按类型 ALTER（2026-12-15）
+
+「新建表 ▸」之外，**编辑已存在**的外部 / 分区表同样认表类型（仅 PG / MySQL；建表门控口径不变）：
+
+- PG 反查（`read_pg_design`）：表属性查询补列 `relkind`、过滤加 `'f'`（原 `IN ('r','p','v','m')`
+  把外部表整个漏掉）→ `'f'→table_kind=1`、`'p'→2`。外部表追查 `pg_foreign_table ×
+  pg_foreign_server` 回填 SERVER，`pg_options_to_table` 拼 `key 'value', …` 回填 OPTIONS；
+  分区表用 `pg_get_partkeydef`（`RANGE (id)` / `HASH ((a+b))`）经 `split_partkey` 拆回策略 + 键。
+  PG 没有「分区数」概念（分区是独立子表），count 不回填。
+- MySQL 反查（`read_mysql_design`）：`information_schema.PARTITIONS` 有分区即 kind=2，回填
+  策略 / 键 / 分区数；非分区表查询 0 行、kind 保持 0。
+- 选项子页零改动：本就按 `ds.options.table_kind` 显隐外部 / 分区专属行，写回哨兵（6–9 / 100 / 101）
+  已存在，回填后即自动显示并可编辑。
+- 按类型生成增量：`design_alter_kw`——PG × 外部表发 `ALTER FOREIGN TABLE`，其余 `ALTER TABLE`；
+  `design_apply_statements` 的 alter 闭包与 `design_col_alter`（签名加 `alter_kw`）全部走它，
+  外部表注释走 `COMMENT ON FOREIGN TABLE`。分区表照常 `ALTER TABLE`。
+- 三道守卫（现场提示说人话）：① `table_kind` 相对基线被改 → 「不能改已存在表的表类型」；
+  ② 分区表删分区键列（键按逗号逐项比对，`"id"` 带引号形态兼容）→ 「『x』是分区键…」；
+  ③ 外部表加主键 / 改填充因子 / 表空间 / 不记录 / 集群 / 继承 → 逐项拒（外部表没有堆存储）。
+- 同轮补：B 项「保存走整表重建」的尾巴——SQLite 列重定义已由
+  `design_sqlite_rebuild_statements` 整表替换（临时表 → 拷公共列 → 换名 → 重建索引 / 外键 /
+  触发器，前后 `PRAGMA foreign_keys`）。
+
+**验证**：`split_partkey_parses_pg_partkeydef`、`alter_kw_foreign_only_for_pg`、
+`apply_statements_use_alter_foreign_table_for_pg_foreign`、
+`apply_statements_reject_dropping_partition_key`、`apply_statements_reject_table_kind_switch`；
+反查两条目录查询是只读 `meta_rows_or_empty`，读不到留空不断链（真库往返离线测不到，与
+「获取时间」同限制，代码路径与既有反查同构）。
 
 **验证**：`grid_undo_redo_steps_and_pending_summary` 覆盖改格 → 撤销 → 重做、粘贴只退一步、
 加行 / 删行撤销、同值设置不留步、重做重放删除；网格前缀 32 条用例全绿；隔离实例中实测改格
@@ -996,9 +1049,9 @@ SQLite 主机显示本地文件、端口为 0 时显示 --），版本号按连�
 结果逐条进「消息日志」：序号、成败图标、语句首行、消息 / 影响 N 行 / 错误文本、耗时，
 页脚汇总「部署完成：N 条语句，M ms」，有失败则首条报错留在页脚、后面未跑的语句标为跳过。
 
-**比较范围**：首屏页脚「选项」下拉按引擎列出 表 / 视图 / 实体化视图 / 函数 / 存储过程
-（默认全选，至少留一类才能开始）；引擎不支持的类目不出现（MySQL 无实体化视图，SQLite 只有表与视图）。
-源与目标引擎必须一致（同一套目录查询口径），演示连接被过滤。触发器 / 数据不参与。
+**比较范围**：首屏页脚「选项」下拉按引擎列出 表 / 视图 / 实体化视图 / 函数 / 存储过程 / 触发器
+（默认全选，至少留一类才能开始）；引擎不支持的类目不出现（MySQL 无实体化视图，SQLite 只有表、视图与触发器）。
+源与目标引擎必须一致（同一套目录查询口径），演示连接被过滤。触发器自 2026-12-09 起参与比较（见下节），数据不参与。
 
 **取数**：表结构按库 / 模式整批取回，不再逐表往返——MySQL 7 条目录查询
 （列 / 约束 / 约束列 / 外键规则 / 检查 / 索引 / 表注释）、PostgreSQL 4 条
@@ -1056,6 +1109,229 @@ tab 栏贴着 DDL 正文上沿、两栏顶在正文槽上沿且不溢出（回�
 一条真机 PG 用例（`--ignored`，打 datawalk 开发库的独立测试库）：
 public 模式与新建 cmp 模式比较，断言差异分类、脚本按 `"cmp"` 限定、目标端多出的表给注释 DROP、
 实体化视图能读到定义，再把 public 与自身比较断言 8 个对象全部判为相同。
+
+## 结构同步补触发器比较（2026-12-09）
+
+对齐 Navicat 结构同步：比较范围新增「触发器」类目（`CAT_TRIGGER`），首屏「选项」下拉、
+「按对象类型分组」树、保存 / 加载配置文件（`ProfileFile.triggers`）同步接入；引擎不支持的类目不出现
+（三家 MySQL / PG / SQLite 都有触发器，故三者均出现，图标 `ZedIcon::BoltOutlined`）。
+
+**取数**：新增 `load_triggers` 与例程同款「一次取回名字 + 完整 DDL」——PG 一条
+`pg_get_triggerdef(oid)` 查询（连 `pg_class` / `pg_namespace`，滤掉 `tgisinternal` 内置触发器）；
+MySQL 先列 `information_schema.TRIGGERS` 再逐个 `SHOW CREATE TRIGGER`（按内容挑 CREATE 开头的列，
+同 `mysql_routine_ddl`）；SQLite 读 `sqlite_master.sql`。PG 的 DROP 需要所挂表名，故 `TriggerDef` 存了 `table`。
+
+**脚本口径**：按规范化定义正文比对，改动一律「先 `DROP TRIGGER IF EXISTS` 再 CREATE」（三家都没有
+`CREATE OR REPLACE TRIGGER`，PG 14+ 才有，不依赖）；PG 跨模式比较先把定义里的源模式名换成目标模式
+（`trigger_retarget` 复用 `pg_qualifier_swap`）；MySQL 用 `mysql_view_body` 把源库名换成目标库名；
+目标端多出的触发器给注释掉的 DROP，部署时 `has_sql_code` 会跳过纯注释。表脚本头 / 首屏页脚文案里的
+「触发器不参与比较」相应去掉，改成「数据不参与比较」。
+
+**验证**：`structure_compare` 纯函数用例新增 2 条（`trigger_drop` 三家形态与注释开关、
+`trigger_retarget` PG 换模式 + SQLite 补分号）；SQLite 真库往返无头用例把「一类都不勾」的判定改成
+同时关掉触发器类目，并在真正跑一轮时保持开启，让 `load_triggers` 走真 SQLite 文件不报错。
+`cargo test --bin daro-rs` 629 passed / 0 failed / 42 ignored。
+
+## 结构同步扩展到 SQL Server / Oracle（2026-12-09）
+
+**拦路虎在读取层**：结构同步的表比较、建表 / 改列 / 索引 / 外键脚本全部押在
+`read_design_meta` → `DesignMeta` 上，而它对这两档此前直接返回「暂未接入」。DDL
+生成侧（`design_create_sql_at` / `design_col_alter` / `design_index_sql_at` /
+`design_fk_sql` / `design_unique_sql` / `design_check_sql`）其实早就有 SQL Server
+分支、Oracle 索引 / 建表分支，缺的只是「把真库结构读进 `DesignMeta`」。
+
+**新增反查**（`main.rs`）：`read_sqlserver_design` 走 `sys.columns` /
+`sys.key_constraints` / `sys.indexes` / `sys.foreign_keys` / `sys.check_constraints` /
+`sys.extended_properties`（`INFORMATION_SCHEMA` 拿不到标识列、索引方法）；
+`read_oracle_design` 走 `ALL_TAB_COLUMNS` / `ALL_TAB_COLS`（标识列）/ `ALL_COL_COMMENTS` /
+`ALL_CONSTRAINTS` + `ALL_CONS_COLUMNS` / `ALL_INDEXES` + `ALL_IND_COLUMNS` /
+`ALL_TAB_COMMENTS`，owner 为空按 `USER`、否则按字典惯例 `UPPER(...)` 匹配。两档的
+「行 → `DesignMeta`」折成纯函数 `mssql_build_meta` / `oracle_build_meta`（行契约写死在
+注释里），与设计器共用，可离线断言。SQL Server 默认值 / 检查走 `OBJECT_DEFINITION`
+剥外层括号；Oracle 跳过系统生成的 `IS NOT NULL` 检查约束（避免与字段级非空重复、
+回写撞 NOT NULL）。Oracle 列把长度 / 小数并进类型串（`VARCHAR2(100)` / `NUMBER(10,2)`）。
+
+**补 Oracle 改列**：`design_col_alter` 此前没有 Oracle 分支（落到 `_ => Err`），加了
+`MODIFY (列 类型 [DEFAULT …] [NOT NULL])` 一条 + 注释独立 `COMMENT ON COLUMN`；
+标识列改动仍保守报错（Oracle 12c IDENTITY 不能简单 MODIFY）。
+
+**放开门控**（`structure_compare.rs`）：`supports()` 纳入 SQL Server / Oracle；
+`has_routines()` 纳入两档；`cat_supported` 的实体化视图放开给 Oracle（MySQL / SQL Server
+仍无）；`has_schema()` 从「仅 PG」改成 PG / SQL Server / Oracle（首屏才出「模式」下拉）；
+`query_version` 加 `SELECT @@VERSION` / `SELECT banner FROM v$version WHERE ROWNUM=1`。
+表结构两档走 `load_table_metas` 的逐表 `read_design_meta` 兜底分支（口径与设计器一致），
+MySQL / PG 的整批路径不动。
+
+**取数 / 脚本方言**：`load_views` 加 SQL Server（`information_schema.views.VIEW_DEFINITION`
+带 CREATE 头 → 与 SQLite 一样 `strip_create_view` 剥头）与 Oracle（`ALL_VIEWS.TEXT` /
+`ALL_MVIEWS.QUERY` 即 AS 后正文）；`load_routines` 加 SQL Server（`information_schema.routines`
+一次取全，正文即 CREATE 语句）与 Oracle（`ALL_SOURCE` 按 (name,type) 聚合行）；
+`load_triggers` 加 SQL Server（`sys.triggers` + `OBJECT_DEFINITION`）与 Oracle
+（`ALL_TRIGGERS` + `DBMS_METADATA.GET_DDL`，去掉结尾独立 `/`）。Oracle 没有
+`CREATE OR REPLACE` 头时 `ensure_oracle_replace` 补回；`routine_replaces()` 判 PG / Oracle
+原地替换、MySQL / SQL Server 先 DROP 再建；`view_drop` / `routine_drop` / `trigger_drop`
+对 Oracle 一律裸 DROP（无 `IF EXISTS`），SQL Server 带架构限定。
+
+**验证**：`structure_compare` 纯函数用例 +3（`mssql_build_meta` 列 / 标识主键 /
+唯一 / 索引 / 外键 / 检查 / 表注释、`oracle_build_meta` 类型拼接 / 系统非空检查跳过 /
+外键引用列、两档例程 / 视图 / 触发器 DROP 与 `CREATE OR REPLACE` 形状）；三条
+`#[ignore]` 真库用例 `sqlserver_real_compare_self_matches`、
+`sqlserver_real_compare_reports_differences`（默认打 docker `127.0.0.1,14330`，
+`DARO_MSSQL_*` 覆盖，连不上即 skip）与 `oracle_real_compare_self_matches`
+（`DARO_ORA_*` 才跑）。
+
+**本地 docker 真库已端到端验证**（2026-12-09，起了 `daro-mssql` 与 `daro-oracle-test`
+gvenzl/oracle-free:23 两个现成容器，各自 seed 了 customers/orders（标识列 + 主键 + 唯一 +
+外键 + CHECK + 索引 + datetime2/nvarchar(max)）+ 视图 + 触发器）：
+- SQL Server：自比全「相同」；`dbo` vs `dst`（目标少一列 / 改长度 / 多一张表）跑出
+  `customers=修改`、`orders=新增`、`only_dst=删除`、脚本含 `ADD … email` —— 读取 + 差异生成 +
+  脚本方言全通。
+- Oracle：驱动（纯 Rust oracle-rs，无需 OCI）握手成功，自比 `CUSTOMERS/ORDERS/V_CUSTOMERS/
+  TRG_ORDER_TOUCH` 全「相同」。真库跑暴露并修了三处：① `ALL_VIEWS.TEXT` / `ALL_MVIEWS.QUERY` /
+  `ALL_TAB_COLUMNS.DATA_DEFAULT` / `ALL_CONSTRAINTS.SEARCH_CONDITION` 都是 **LONG**，纯 Rust
+  驱动 + `COALESCE(..,'')` 直接 ORA-00932；视图 / 物化视图改用 `DBMS_METADATA.GET_DDL`（CLOB，
+  且 `view_create` 识别 CREATE 开头原样用、不再二次包壳），检查条件改用 `SEARCH_CONDITION_VC`
+  （VARCHAR2 双胞胎），Oracle 列默认值本轮先不比对（LONG 限制，留空）。② 标识列列名是
+  `ALL_TAB_COLS.IDENTITY_COLUMN`，不是 `IDENTITY`。③ **跨全部引擎的触发器误判 bug**：比较时
+  源端走了 `ensure_semi`（补了分号）而目标端拿原文，相同触发器被判「修改」——改为两侧都
+  `ensure_semi` 后再比；此 bug 由 Oracle 自比「TRG 本该相同却判修改」抓出，PG / MySQL / SQLite
+  同样受影响，一并修好。
+- 离线全量：`cargo test --bin daro-rs` 632 passed / 0 failed / 45 ignored（未回归）。
+
+## 结构同步真库一键验证 + Oracle 列默认值 + 数据传输引擎（2026-12-09 续）
+
+**① 一键脚本 / CI（`scripts/run_live_db_tests.ps1` + `.sh` + `.github/workflows/daro-tests.yml`）**
+一条命令跑完「起库 → 灌夹具 → 跑真库用例 → 假绿检测」。核心是**防假绿**：用例连不上会自打
+`[mssql] skip` / `[mssql-diff] skip` / `[oracle] skip` / `[dt] skip` 但仍记 `passed`；脚本 grep
+这些标记，命中即 `exit 2`（PARTIAL-SKIP），只有 4 条全 ok 且无 skip 才 `exit 0`。容器有同名就
+`docker start`（复用本机现成的 `daro-mssql` / `daro-oracle-test`），没有才 `docker run`（带
+`ACCEPT_EULA` / `ORACLE_PWD`）。夹具幂等（drop 重建）。PS 脚本刻意 **ASCII-only**：Windows
+PowerShell 5.1 按系统码页读无 BOM 的 UTF-8，中文注释会乱码并把解析器带崩（实测踩坑）。
+CI 分两 job：`offline`（纯 `cargo test`，无需库）与 `live-db`（跑该 bash 脚本）。
+
+**② Oracle 列默认值比对（绕 LONG）**：`ALL_TAB_COLUMNS.DATA_DEFAULT` 是 **LONG**，纯 Rust 驱动读不了、
+SQL 里 `COALESCE/TRIM` 直接 ORA-00932。改用 Oracle 12c 的内联 `WITH FUNCTION default_of(...) RETURN
+VARCHAR2` 在 PL/SQL 里把每列 LONG 取进 `VARCHAR2(4000)` 再当普通列返回（PL/SQL 允许 LONG→VARCHAR2
+赋值，SQL 不允许）。标识列的默认值是内部序列 `…ISEQ$$_….NEXTVAL`，不是用户默认值，`oracle_build_meta`
+里按 `IDENTITY_COLUMN=YES` 清空，否则回写会带个不存在的序列。默认文本按行分片存，`oracle_default_expr`
+压成单行、去尾分号。真库自比复跑通过（默认值读出不报错、相同表仍判「相同」）。
+
+**③ 数据传输（新引擎 + 对话框，接真菜单）**：
+- 引擎 `src/data_transfer.rs`：`plan_mapping`（按列名大小写不敏感匹配，源多列忽略、目标无源列跳过）、
+  `transfer_table`（读源 `SELECT *` → 读目标 `SELECT * WHERE 1=0` 拿列名 → 复用
+  `data_import::build_insert_batches` 分批 `INSERT` → 逐批在目标执行 + 进度/取消）。值渲染 / 方言引号
+  直接吃导入向导那套成熟件，不重写。
+- 对话框 `src/data_transfer_dialog.rs`：源 / 目标各「连接 → 库 → 表」下拉（后台 `cx.spawn` 拉
+  `catalog::query_databases` / `query_objects`，默认模式 dbo/public/owner），清空目标勾选，
+  「开始传输」后台跑引擎 + 进度轮询 + 结果 / 报错。**已把工具菜单的「数据传输…」从死标签接真**
+  （顶栏 `tools_bar_menu` 与 macOS `native_app_menu` 两处，`Cmd::DataTransfer`），行序不变，
+  `tools_bar_menu_matches_reference` 仍绿。
+- 局限（下轮向导迭代）：拖拽式列映射、跨非默认模式、自动建目标表、类型不兼容转换、NULL 与空串的
+  区分（字符串投影的固有精度损失，默认按空串→NULL）。多语言 i18n 作为独立系统单开一轮，本轮未动。
+
+**验证**：数据传输离线 +2（`mapping_matches_by_case_insensitive_name_and_skips_unmatched`、
+`mapping_reuses_import_batcher_shape`），对话框无头 +1（`tools_data_transfer_opens_window`），真库
++1 ignored（`sqlserver_real_table_data_transfer`：同实例 `dbo.customers` 整表搬到 `dst.customers_copy`，
+断言目标行数 == 源行数、写入 > 0，连不上自动跳过）。本地 docker 真库：`scripts/run_live_db_tests.ps1`
+跑出 **4 passed / 0 skipped / PASS**。离线全量 `cargo test --bin daro-rs` **635 passed / 0 failed /
+46 ignored**。
+
+## 数据传输补齐：NULL 保真 + 自动建目标表 + 跨模式（2026-12-09 续）
+
+承接上节，把数据传输从「能搬」推到「搬得对」，并顺手修了两个结构同步部署侧的真 bug。
+
+- **NULL / 空串保真**：各驱动把 NULL 统一渲染成文本 `"NULL"`、空串仍是 `""`（`NULL_TEXT` 全局约定）。
+  引擎写目标时改用 `null_as="NULL"` + `empty_as_null=false`，单元格恰为 `"NULL"` 才写 SQL NULL、真空串保留
+  `''`。此前沿用导入向导默认的 `empty_as_null=true` 会把真实空字符串误写成 NULL。离线 `null_sentinel_preserved_and_empty_string_kept`
+  + 真库断言「源有一行 email 为 NULL → 目标仍 IS NULL」双重锁死。
+- **目标表不存在自动建表**（`TransferOptions.create_target_if_missing`）：读不到目标列时，用
+  `read_design_meta(源)` → `structure_compare::create_script(目标方言,…)`（该函数提升为 `pub(crate)`）生成建表
+  DDL，`split_sql_statements` 拆开逐句执行再重读列。建出来的目标**去掉自增 / 标识 / 生成列**（保留主键 /
+  唯一 / 外键 / 检查 / 索引），这样源里读到的显式主键值能直接插入，避免 SQL Server `IDENTITY_INSERT OFF` 拒绝。
+  真库 `sqlserver_real_transfer_auto_create` 验证：`dbo.customers` → 不存在的 `dst.auto_copy` 自动建 + 全量搬，
+  行数对上。
+- **跨模式选择**：对话框源 / 目标各加「模式」下拉（`catalog::query_schemas`，无模式层引擎自动填默认并跳过），
+  表列表按所选模式取，不再只限默认模式。
+
+**顺带修的结构同步部署 bug**（此前只在真库「执行建表」时才暴露，自比/差异脚本因不落库没触发）：
+① `create_script` 结尾补默认值的 `ALTER COLUMN … SET DEFAULT` 之前对**所有非 MySQL**下发，但这是 **PG 专有
+语法**，SQL Server / Oracle 执行报 `Incorrect syntax near 'SET'`；且它们的默认值已在 `design_col_sql` 行内带上。
+改成仅 PG 下发。② SQL Server 列 / 结构的 `COLLATE` 名此前用引号 / 方括号包裹（`COLLATE [SQL_Latin1_General_CP1_CI_AS]`），
+SQL Server 排序规则必须是裸标识符，报 `Incorrect syntax near 'SQL_Latin1…'`；`design_col_sql` 与
+`structure_compare::col_def` 两处对 SQL Server 改成裸写。
+
+**验证**：一键脚本升到 **5 条真库用例**（结构 ×3 + 数据传输 ×2），并加 `--test-threads=1` 串行化——
+并发跑时多个用例共享同一 SQL Server 实例、互相建删表会偶发打架（实测一次并行 4/5、串行 5/5）。
+`scripts/run_live_db_tests.ps1` 现跑 **5 passed / 0 skipped / PASS**。离线全量 **636 passed / 0 failed /
+47 ignored**（+1 NULL 保真离线、+1 auto_create 真库 ignored）。
+
+## i18n 多语言地基（2026-12-09 续）
+
+**`src/i18n.rs`**：
+- `enum Lang { Chinese, English }` + `code()` / `from_code()`（认 `zh/zh-cn/en/en-us`…）。
+- **当前语言是进程级全局静态**（`AtomicU8`），沿用本仓 `palette::active()` / `sql_highlight::set_dark` 的全局约定——
+  渲染深处直接 `t!("key")`，不必把 `Lang`/`cx` 一路透传。默认中文。
+- 翻译表 `entry(key) -> Option<(zh, en)>`：一个 `match` 返回中英对。选 `match` 而非哈希表：编译期展开、零依赖、
+  重复臂编译报错防重名/漏改。带参用 `{0}`/`{1}` 位置占位，`t_args` 逐位 `replace`。
+- **未登记键原样返回键名**（`t!("nope")`→"nope"），漏译在界面肉眼可见；单测 `every_registered_key_has_distinct_zh_and_en`
+  遍历 `all_keys()` 断言每条中英都非空且不同。
+- `#[macro_export] macro_rules! t`：`t!("k")` / `t!("k", a, b)`。
+
+**持久化 / 启动**：`Store` 加 `#[serde(default="default_language")] language: String`（落 connections.json，
+与 connections/theme 同文件）；DaroApp 加 `language` 字段。⚠️ **不在 `DaroApp::new` 里 set 全局**——每个测试都
+`open_app` 建 App，会在并发测试里互相覆盖全局静态（实测把 `structure_compare_sqlite_round_trip` 的中文断言带崩）；
+改为**只在 `main()` 真启动时**读存档 `i18n::set_lang` 一次。
+
+**切换入口**：工具菜单末尾加「语言 / Language」项（顶栏 + macOS `Cmd::ToggleLanguage`，放最后是因为
+`tools_bar_menu_matches_reference` 按截图固定了前 7 行下标）。`DaroApp::set_language/toggle_language` 改全局 + 落盘 + 重绘。
+
+**已接入界面**：数据传输对话框**全量**（标题/侧栏/连接·库·模式·表下拉占位/两个勾选/状态/进度/完成/错误）；
+结构同步对话框外壳（窗标题、页脚保存/加载/选项/状态/比较/上一步/重新比较/下一步/开始、源/目标侧栏标题、
+字段标签、连接信息块 7 行、结果页签 DDL 比较/部署脚本/消息日志、分组方式、分组标题、三列头、复制脚本、
+筛选占位、比较范围下拉）。**关键取舍**：`cat_title`/`DiffStatus::label` 同时喂给**部署脚本注释**（`-- 范围:` /
+`-- [新增]`），所以它们保持固定中文、另设 `cat_ui()`/分组标题键走 i18n——部署产物不该随界面语言变。
+
+**测试防并发**：语言是全局静态，新增 `i18n::lock_lang()`（`static Mutex`），所有会改语言或断言中文标签的用例
+持锁并钉死中文（`structure_compare_sqlite_round_trip` 也加了），消除并行 flake。新增单测 5（键表完整性 / 切换 /
+位置参数 / 未登记回落 / code 往返）+ 1 集成（`language_switch_persists_and_applies` 切英→断全局生效→落盘 en→切回）。
+
+离线全量 `cargo test --bin daro-rs` **642 passed / 0 failed / 47 ignored**；结构同步 + 数据传输 5 条真库用例
+接 i18n 后重跑仍 **5/5 PASS**。后续：把 i18n 扩到主界面 / 其它对话框、翻译运行期拼接的动态提示、加更多语言档。
+
+## i18n 铺到菜单/运行期提示 + KV 浏览器真库验证（2026-12-09 续）
+
+**① i18n 就地翻译通道**：给「已有几百条硬编码中文」的老代码补了一条低风险的推广路（新写的两个对话框用的是 `t!` 键式，老代码逐条起 key 不现实）。
+- 新增 `L!("中文")` / `tr_cn`：**中文态字节级原样返回**（按中文标签匹配的 UI 测试零风险），英文态查 zh→en 表 `en_of`，
+  表里没有的原样返回——动态内容（用户查询名、对象名）本就不该译。带占位用 `L!("…{0}", x)`。
+- **集中套用在 helper 层**：macOS `native_app_menu.rs` 的 `mi/mi_arg/mi_dead/sub/placeholder_sub` 与
+  新增 `ma`（直接挂 gpui 动作的项）内部 `tr_cn` 一次，整棵原生菜单树接入；顶层 `Menu::new(tr_cn("文件"))` 等 10 个菜单名各自包一次。
+  Windows/Linux 顶栏：`pmi` 取代静态 `PopupMenuItem::new("中文")`（`MenuItem::new("…`→`pmi("` 是同参数 1:1 替换，括号安全，
+  一次 replaceAll 覆盖 91 处含右键菜单）；菜单条显示名 `.label(tr_cn(name))`，dispatch/按钮 id 仍用原始名（测试按中文点击不受影响）。
+- **语言从进程级 AtomicU8 改线程本地 `Cell`**：进程级静态会让并发测试各建 App 时互相覆盖（实测把 native 菜单中文断言带崩），
+  且后台执行器线程读到的是默认值。线程本地后：主线程 `main()` 启动读存档 `set_lang` 一次即对 UI 生效；每个 `#[test]`
+  在自己的线程，翻语言不串台。`lock_lang()` 仍保留给会在同线程翻语言再断言的用例双保险。
+- 局限（留后续）：`.child("中文")` / `.label("中文")` 这类**方法调用**不便做 1:1 括号安全替换，主窗口正文 chrome / 状态栏 /
+  tooltip 未铺；背景线程里 `compare_objects` 拼的错误/告警因为是线程本地默认中文，在英文态不会翻（要翻得把 lang 传进后台闭包）。
+
+**② 两对话框运行期提示接 `L!`**：结构同步的校验错误（选库/同引擎/同库/无驱动/至少一类）、比较中进度、
+脚本只供复核提示、部署完成/失败（带参）、清单读取失败（带参）、空态提示；数据传输的同类提示。
+
+**③ KV 浏览器（台账此前标 ⬜，实则 `KvState` 早已实现）**：键浏览页（SCAN + pattern/type 过滤 + 载入更多分页、
+value 读取/大值分页/编辑写回、hash 字段 HSCAN 过滤、TTL 设置、删键），入口 Redis 库右键「浏览键」→ `open_kv_tab`。
+本轮补「落到底」的真库验证：起本机 `daro-redis-probe`（口令 `Daro#Probe1`，`redis-cli` 灌 `probe:greeting`(string)/
+`probe:user`(hash)），加 `#[ignore] live_redis_scan_read_and_write_roundtrip`：scan 扫到 greeting→read 值→
+set/read/delete 往返，跑真 Redis（连不上即 skip，脚本用 `--nocapture` + grep skip 标记防假绿）。**顺带修掉一个只有真服务器
+才暴露的驱动 bug**：`scan` 对空结果页仍发 `pipe.query` → redis-rs 报「empty command」→ 扫空库整次失败（mock RESP 恒有键，测不到）；
+改成 `keys.is_empty()` 时跳过 pipeline。
+
+**验证**：离线全量 **644 passed / 0 failed / 48 ignored**（+2 i18n 就地翻译单测：中文态原样 / 英文态查表+未知透传，
++1 KV 真库 ignored）；live Redis 用例 **REAL PASS**（无 skip 标记）；native 菜单 + 顶栏 + 结构同步中文断言用例在
+线程本地下重跑两轮全绿（并发 flake 消除）。改动**未提交**，容器仍开。
+
+**下一轮候选**（体量 / 需独立地基，明确不塞本轮）：把 i18n 铺到主窗口正文 chrome（需要给方法调用做带参包装或引入
+`format_ident!` 式编译期抽取）、把 lang 传进后台线程让运行期告警可译、表数据导出**分步向导**重做（现单页已全，是 UX）、
+以及更多语言档 / RTL。
+
 
 ## SQL 展示区统一成可选可滚的代码块（2026-11-13）
 

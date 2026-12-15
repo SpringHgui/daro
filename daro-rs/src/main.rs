@@ -46,6 +46,9 @@ mod sql_highlight;
 mod json_highlight;
 mod sql_preview;
 mod structure_compare;
+mod data_transfer;
+mod data_transfer_dialog;
+mod i18n;
 mod table_copy;
 mod object_copy;
 mod table_ops;
@@ -739,7 +742,7 @@ static EMPTY_CONN: mock::Connection = mock::Connection {
     oracle: None,
 };
 
-/// 数据网格的客户端布局（列宽 / 列序）。只影响本机显示，绝不写回表结构。
+/// 数据网格的客户端布局（列宽 / 列序 / 缩放 / 行高 / 冻结列）。只影响本机显示，绝不写回表结构。
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct TableLayout {
     /// 列宽：按原始列下标记，重排列序后依然对得上
@@ -748,6 +751,15 @@ struct TableLayout {
     /// 显示序 → 原始列下标；空 = 自然序
     #[serde(default)]
     order: Vec<usize>,
+    /// 网格缩放系数（「显示 ▸ 缩放」）；旧存档缺字段回落 1.0
+    #[serde(default = "default_grid_zoom")]
+    grid_zoom: f32,
+    /// 基准行高（「显示 ▸ 设置行高」）；旧存档缺字段回落 `T_ROW_H`
+    #[serde(default = "default_grid_row_h")]
+    grid_row_h: f32,
+    /// 冻结列数（「显示 ▸ 冻结列」）；旧存档缺字段 0 = 不冻结
+    #[serde(default)]
+    frozen_cols: usize,
 }
 
 /// 主窗口三栏里哪一侧的侧栏。拖宽把手用它区分左右（右侧是拖「左边缘」）。
@@ -823,14 +835,35 @@ struct Store {
     /// 只改界面的 `Theme::font_family`，SQL 编辑器等仍走 Consolas。
     #[serde(default = "default_ui_font")]
     ui_font: String,
+    /// 界面语言码（i18n）；旧存档缺字段按中文。见 [`i18n::Lang`]。
+    #[serde(default = "default_language")]
+    language: String,
+}
+
+fn default_language() -> String {
+    "zh".to_string()
 }
 
 fn default_run_pane() -> u8 {
     2
 }
 
+fn default_grid_zoom() -> f32 {
+    1.
+}
+
+fn default_grid_row_h() -> f32 {
+    T_ROW_H
+}
+
 pub(crate) fn default_ui_font() -> String {
     "Segoe UI".to_string()
+}
+
+/// 弹层菜单项的「就地翻译」构造：中文态原样（UI 测试按中文标签匹配，零风险），
+/// 英文态查 zh→en 表。取代直接 `pmi("中文")`，一处套用到全部静态菜单项。
+pub(crate) fn pmi(label: impl Into<String>) -> PopupMenuItem {
+    PopupMenuItem::new(i18n::tr_cn(label))
 }
 
 /// 落盘用的连接清单：没勾「保存密码」的条目抹掉口令。内存里那份仍带着，
@@ -1668,6 +1701,12 @@ fn ui_main() {
         // MCP 开关是开的就补上自启登记与后台进程；关着时什么都不做。
         let _ = daro_rs::mcp::boot();
 
+        // 界面语言在真正启动时落一次全局（不进 DaroApp::new，否则每个测试各建各的 App 会并发覆盖全局静态）。
+        let saved_lang = load_store().map(|s| s.language).unwrap_or_default();
+        i18n::set_lang(
+            i18n::Lang::from_code(&saved_lang).unwrap_or(i18n::Lang::Chinese),
+        );
+
         let (win, root) = open_main_window(cx, startup_files);
 
         // DARO_DEBUG 自动化冒烟：不依赖真实键盘 / 前台（锁屏下也能跑），
@@ -1954,6 +1993,10 @@ struct OpenTab {
     /// 的全撤，Ctrl+Z 只退最近一步（改格 / 粘贴 / 增删行都算一步）。
     undo: Vec<GridSnapshot>,
     redo: Vec<GridSnapshot>,
+    /// 撤销栈合并：记录栈顶那一步「只改了哪个格」(显示行, 列原下标)。连续对同一格
+    /// 的编辑并入同一步撤销（栈顶快照即该格的原始态）；任何其它操作（粘贴 / 加行 /
+    /// 删行 / 换格 / 撤销 / 重做 / 退回基线）都把它清成 None，另起一步。
+    undo_last: Option<(usize, usize)>,
     /// 数据页签的筛选 / 排序面板（参考界面网格工具条漏斗）；设计 / 查询页签不用。
     filter: filter::FilterState,
     /// SQLite 表页的远程分页状态：Some 时 data 只装当前页，筛选 / 排序 /
@@ -1978,6 +2021,13 @@ struct OpenTab {
     col_order: Vec<usize>,
     /// 客户端列宽缓存：原始列下标 → 像素宽；未命中走自适应。
     col_widths: HashMap<usize, f32>,
+    /// 「显示 ▸」缩放系数（0.5–2.0，默认 1.0）：数据网格的行高 / 列宽 / 字号一起乘它。
+    grid_zoom: f32,
+    /// 数据网格行高（像素，默认 [T_ROW_H]）；「显示 ▸ → 设置行高」就地改，再乘 grid_zoom。
+    grid_row_h: f32,
+    /// 冻结列数：最前 `frozen_cols` 个显示列钉在左侧不随横向滚动移出；0 = 不冻结。
+    /// 「显示 ▸ → 冻结列」把当前列及之前的列钉住，「解除所有冻结列」归零。
+    frozen_cols: usize,
     /// 网格滚动句柄（数据页 / 查询结果共用）：渲染时读偏移做行虚拟化，
     /// 偏移一变 gpui 就会重绘读取过它的视图。按页签各持一个，分屏时
     /// 两个网格互不干扰。
@@ -2141,6 +2191,8 @@ impl OpenTab {
             self.undo.remove(0);
         }
         self.redo.clear();
+        // 通用入栈（粘贴 / 加行 / 删行 / 填充…）都打断「同格连续编辑」的合并链。
+        self.undo_last = None;
     }
 
     fn restore_grid_snapshot(&mut self, snap: GridSnapshot) {
@@ -2920,10 +2972,8 @@ pub(crate) fn read_design_meta(tg: &backend::Target, table: &str) -> Result<Desi
         backend::Target::MySql { db, .. } => read_mysql_design(tg, db, table),
         backend::Target::Pg { schema, .. } => read_pg_design(tg, schema, table),
         backend::Target::Sqlite { db, .. } => read_sqlite_design(tg, db, table),
-        // SQL Server 的建表 / 改表 DDL 由客户端拼，暂未接入设计器
-        backend::Target::SqlServer { .. } => {
-            Err("SQL Server 表设计暂未接入，请用查询页执行 DDL".to_string())
-        }
+        // SQL Server 表设计：走 sys.* 目录（同结构同步口径）
+        backend::Target::SqlServer { schema, .. } => read_sqlserver_design(tg, schema, table),
         backend::Target::Mongo { .. } => Err("MongoDB 集合没有表设计".to_string()),
         backend::Target::Access { .. } => Err("Access 连接为只读，不支持表设计".to_string()),
         // ClickHouse 的建表要定排序键 / 分区 / 编解码，设计器暂未接入
@@ -2934,10 +2984,8 @@ pub(crate) fn read_design_meta(tg: &backend::Target, table: &str) -> Result<Desi
         backend::Target::Snowflake { .. } => {
             Err("Snowflake 表设计暂未接入，且该档只读，请在 Snowflake 自己的客户端执行 DDL".to_string())
         }
-        // Oracle 的建表要落表空间、列注释走独立的 COMMENT 语句，设计器暂未接入
-        backend::Target::Oracle { .. } => {
-            Err("Oracle 表设计暂未接入，请用查询页执行 DDL".to_string())
-        }
+        // Oracle 表设计：走 ALL_* 数据字典（同结构同步口径）
+        backend::Target::Oracle { schema, .. } => read_oracle_design(tg, schema, table),
     }
 }
 
@@ -3670,6 +3718,30 @@ fn read_mysql_design(
         meta.options.comment = r.first().cloned().unwrap_or_default();
     }
 
+    // ── 分区表：information_schema.PARTITIONS 有分区即判为分区表 ──
+    // MySQL 的 RANGE / LIST 分区键在 PARTITION_EXPRESSION（hash 键同样落这里）；
+    // 非分区表该查询 0 行，kind 保持 0。
+    if let Some(r) = meta_rows_or_empty(
+        tg,
+        &format!(
+            "SELECT PARTITION_METHOD, PARTITION_EXPRESSION, COUNT(*) \
+             FROM information_schema.PARTITIONS \
+             WHERE TABLE_SCHEMA = '{dbl}' AND TABLE_NAME = '{tbl}' \
+               AND PARTITION_NAME IS NOT NULL \
+             GROUP BY PARTITION_METHOD, PARTITION_EXPRESSION"
+        ),
+    )
+    .into_iter()
+    .next()
+    {
+        if r.len() >= 3 {
+            meta.options.table_kind = 2;
+            meta.options.partition_strategy = r[0].to_ascii_lowercase();
+            meta.options.partition_key = r[1].clone();
+            meta.options.partition_count = r[2].clone();
+        }
+    }
+
     // ── 视图正文（表读不到，留空）──────────────────────────
     // `VIEW_DEFINITION` 就是 SELECT 本体，不带 CREATE VIEW 头；没有 SHOW VIEW 权限时为空。
     meta.definition = view_definition(
@@ -3894,19 +3966,20 @@ fn read_pg_design(
                JOIN pg_class pc ON pc.oid = ih.inhparent \
                JOIN pg_namespace pn ON pn.oid = pc.relnamespace \
                WHERE ih.inhrelid = c.oid), ''), \
-             COALESCE((SELECT ic.relname FROM pg_index ci \
-               JOIN pg_class ic ON ic.oid = ci.indexrelid \
-               WHERE ci.indrelid = c.oid AND ci.indisclustered LIMIT 1), '') \
-             FROM pg_class c \
-             JOIN pg_namespace nc ON nc.oid = c.relnamespace \
-             WHERE nc.nspname = '{sch}' AND c.relname = '{tbl}' \
-               AND c.relkind IN ('r', 'p', 'v', 'm')"
+              COALESCE((SELECT ic.relname FROM pg_index ci \
+                JOIN pg_class ic ON ic.oid = ci.indexrelid \
+                WHERE ci.indrelid = c.oid AND ci.indisclustered LIMIT 1), ''), \
+              c.relkind \
+              FROM pg_class c \
+              JOIN pg_namespace nc ON nc.oid = c.relnamespace \
+              WHERE nc.nspname = '{sch}' AND c.relname = '{tbl}' \
+                AND c.relkind IN ('r', 'p', 'f', 'v', 'm')"
         ),
     )
     .into_iter()
     .next()
     {
-        if r.len() >= 7 {
+        if r.len() >= 8 {
             meta.options.comment = r[0].clone();
             meta.options.fillfactor = r[1].clone();
             meta.options.tablespace = r[2].clone();
@@ -3914,7 +3987,57 @@ fn read_pg_design(
             meta.options.owner = r[4].clone();
             meta.options.inherit = r[5].clone();
             meta.options.cluster = r[6].clone();
+            // relkind → 表类型：'f' 外部表、'p' 分区表，其余常规
+            meta.options.table_kind = match r[7].as_str() {
+                "f" => 1,
+                "p" => 2,
+                _ => 0,
+            };
         }
+    }
+
+    // ── 外部表：远端服务器名 + fdw 选项（拼成 `key 'value', …` 原样回填）──
+    if meta.options.table_kind == 1
+        && let Some(r) = meta_rows_or_empty(
+            tg,
+            &format!(
+                "SELECT fs.srvname, \
+                 COALESCE((SELECT string_agg(f.name || ' ' || quote_nullable(f.value), ', ') \
+                   FROM pg_options_to_table((SELECT ft.ftoptions FROM pg_foreign_table ft \
+                     WHERE ft.ftrelid = c.oid)) f), ''), \
+                 COALESCE(obj_description(c.oid, 'pg_class'), '') \
+                 FROM pg_class c \
+                 JOIN pg_namespace nc ON nc.oid = c.relnamespace \
+                 JOIN pg_foreign_table ft ON ft.ftrelid = c.oid \
+                 JOIN pg_foreign_server fs ON fs.oid = ft.ftserver \
+                 WHERE nc.nspname = '{sch}' AND c.relname = '{tbl}'"
+            ),
+        )
+        .into_iter()
+        .next()
+    {
+        meta.options.foreign_server = r.first().cloned().unwrap_or_default();
+        meta.options.foreign_options = r.get(1).cloned().unwrap_or_default();
+        // 外部表注释也在这条里兜住（堆查询对 'f' 同样返回，这里以本条为准）
+        if meta.options.comment.is_empty() {
+            meta.options.comment = r.get(2).cloned().unwrap_or_default();
+        }
+    }
+
+    // ── 分区表：pg_get_partkeydef 渲染成 `RANGE (col)`，拆回策略 + 键 ──
+    // PG 分区数不是表属性（每个分区是独立子表），不回填 count。
+    if meta.options.table_kind == 2 {
+        let pk = view_definition(
+            tg,
+            &format!(
+                "SELECT pg_get_partkeydef(c.oid) FROM pg_class c \
+                 JOIN pg_namespace nc ON nc.oid = c.relnamespace \
+                 WHERE nc.nspname = '{sch}' AND c.relname = '{tbl}' AND c.relkind = 'p'"
+            ),
+        );
+        let (strat, key) = split_partkey(&pk);
+        meta.options.partition_strategy = strat;
+        meta.options.partition_key = key;
     }
 
     // ── 视图正文（表读不到，留空）──────────────────────────
@@ -4086,7 +4209,645 @@ fn read_sqlite_design(
     Ok(meta)
 }
 
-/// 剥掉 `CREATE VIEW 名 AS ` 头部，只留 SELECT 正文；不是这个形态就原样返回。
+/// 把 SQL Server 目录行折成整张表设计。纯函数（不碰数据库）：入参是各系统
+/// 视图查询回来的字符串行，口径与 [`read_sqlserver_design`] 里发出的 SELECT 一一对应，
+/// 与结构同步、设计器保存共用同一套拼装。行契约见各函数注释。
+///
+/// - `cols`：`[名, 类型, 长度, 小数位, 可空Y/N, 标识0/1, 默认, 排序规则, 注释]`
+/// - `pk`：主键列名（按序）
+/// - `uq`：`[约束名, 列名CSV]`
+/// - `idx`：`[索引名, 唯一0/1, 列名CSV]`
+/// - `fk`：`[名, 本表列CSV, 引用模式, 引用表, 引用列CSV, 删除动作, 更新动作]`
+/// - `chk`：`[名, 表达式]`
+fn mssql_build_meta(
+    cols: Vec<Vec<String>>,
+    pk: Vec<String>,
+    uq: Vec<Vec<String>>,
+    idx: Vec<Vec<String>>,
+    fk: Vec<Vec<String>>,
+    chk: Vec<Vec<String>>,
+    table_comment: String,
+) -> DesignMeta {
+    let mut meta = DesignMeta::default();
+    let pk_set: HashSet<String> = pk.into_iter().collect();
+    for r in cols {
+        if r.len() < 9 {
+            continue;
+        }
+        meta.cols.push(DesignCol {
+            name: r[0].clone(),
+            ty: r[1].clone(),
+            len: r[2].clone(),
+            dec: r[3].clone(),
+            not_null: r[4].eq_ignore_ascii_case("N"),
+            pk: pk_set.contains(&r[0]),
+            auto_inc: r[5] == "1",
+            comment: r[8].clone(),
+            default: mssql_default_expr(&r[6]),
+            collation: r[7].clone(),
+            identity: String::new(),
+            gen_expr: String::new(),
+            gen_kind: String::new(),
+        });
+    }
+    // 唯一约束：SQL Server 的 UQ 底层就是唯一索引，作为「唯一键」展示、不再重复进索引。
+    // grouped_index_meta 统一输出 [名称, 标志, 列CSV]，唯一约束标志这里用不上。
+    let mut uq_index_names: HashSet<String> = HashSet::new();
+    for r in uq {
+        if r.len() < 3 || r[0].trim().is_empty() {
+            continue;
+        }
+        uq_index_names.insert(r[0].clone());
+        meta.uniques.push(DesignPair {
+            name: r[0].clone(),
+            value: r[2].clone(),
+            ..Default::default()
+        });
+    }
+    for r in idx {
+        if r.len() < 3 {
+            continue;
+        }
+        let name = r[0].clone();
+        if name.trim().is_empty() || uq_index_names.contains(&name) {
+            continue;
+        }
+        let fields: Vec<IndexField> = r[2]
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|n| {
+                let mut f = IndexField::make(&n, "");
+                f.collate_schema.clear();
+                f.collation.clear();
+                f.opclass_schema.clear();
+                f.opclass.clear();
+                f
+            })
+            .collect();
+        if fields.is_empty() {
+            continue;
+        }
+        meta.indexes.push(DesignIndex {
+            name,
+            fields,
+            unique: r[1] == "1",
+            ..Default::default()
+        });
+    }
+    for r in fk {
+        if r.len() < 7 || r[0].trim().is_empty() {
+            continue;
+        }
+        meta.fks.push(DesignForeignKey {
+            name: r[0].clone(),
+            columns: r[1].clone(),
+            ref_schema: r[2].clone(),
+            ref_table: r[3].clone(),
+            ref_columns: r[4].clone(),
+            on_delete: fk_action_ss(&r[5]),
+            on_update: fk_action_ss(&r[6]),
+            comment: String::new(),
+        });
+    }
+    for r in chk {
+        if r.len() < 2 || r[0].trim().is_empty() {
+            continue;
+        }
+        meta.checks.push(DesignPair {
+            name: r[0].clone(),
+            value: mssql_check_expr(&r[1]),
+            ..Default::default()
+        });
+    }
+    meta.options.comment = table_comment;
+    meta
+}
+
+/// SQL Server 的默认值定义来自 `OBJECT_DEFINITION`，常带成对括号（`((0))`、
+/// `(getdate())`），剥掉外层冗余括号后原样回写（表达式形态，不加引号）。
+fn mssql_default_expr(raw: &str) -> String {
+    let mut s = raw.trim();
+    loop {
+        let t = strip_redundant_parens(s);
+        if t == s {
+            break;
+        }
+        s = t;
+    }
+    s.to_string()
+}
+
+/// SQL Server 检查定义：`sys.check_definitions.definition` 形如 `([a]>(0))`，
+/// 剥外层括号即可。标识符带 `[..]` 原样保留（回写时不改写）。
+fn mssql_check_expr(raw: &str) -> String {
+    let mut s = raw.trim();
+    loop {
+        let t = strip_redundant_parens(s);
+        if t == s {
+            break;
+        }
+        s = t;
+    }
+    s.to_string()
+}
+
+/// `sys.foreign_key_columns` 的 referential_action_desc：NO_ACTION / CASCADE /
+/// SET_NULL / SET_DEFAULT / 其余按 NO ACTION。
+fn fk_action_ss(code: &str) -> String {
+    match code.trim().to_ascii_uppercase().as_str() {
+        "CASCADE" => "CASCADE",
+        "SET_NULL" => "SET NULL",
+        "SET_DEFAULT" => "SET DEFAULT",
+        _ => "NO ACTION",
+    }
+    .to_string()
+}
+
+/// SQL Server：走 `sys.*` 目录（`INFORMATION_SCHEMA` 读不到标识列 / 索引方法）。
+/// 与 [crate::structure_compare] 的结构同步共用同一套 `mssql_build_meta` 口径。
+/// 模式为空按 SQL Server 默认 `dbo`。
+fn read_sqlserver_design(
+    tg: &backend::Target,
+    schema: &str,
+    table: &str,
+) -> Result<DesignMeta, String> {
+    let sch = sql_literal(if schema.trim().is_empty() { "dbo" } else { schema.trim() });
+    let tbl = sql_literal(table);
+
+    // ── 列 ──────────────────────────────────────────────────
+    let col_rows = meta_rows(
+        tg,
+        &format!(
+            "SELECT c.name, t.name, \
+             CASE \
+               WHEN t.name IN ('varchar','char','varbinary','binary') THEN \
+                 CASE WHEN c.max_length = -1 THEN 'max' ELSE CAST(c.max_length AS varchar(20)) END \
+               WHEN t.name IN ('nvarchar','nchar') THEN \
+                 CASE WHEN c.max_length = -1 THEN 'max' ELSE CAST(c.max_length / 2 AS varchar(20)) END \
+               WHEN t.name IN ('decimal','numeric','float') THEN CAST(c.precision AS varchar(20)) \
+               WHEN t.name IN ('datetime2','datetimeoffset','time') THEN CAST(c.scale AS varchar(20)) \
+               ELSE '' END, \
+             CASE WHEN t.name IN ('decimal','numeric') THEN CAST(c.scale AS varchar(20)) ELSE '' END, \
+             CASE WHEN c.is_nullable = 1 THEN 'Y' ELSE 'N' END, \
+             COALESCE(CAST(COLUMNPROPERTY(c.object_id, c.name, 'IsIdentity') AS varchar(20)), '0'), \
+             COALESCE(OBJECT_DEFINITION(c.default_object_id), ''), \
+             COALESCE(c.collation_name, ''), \
+             COALESCE(CAST(ep.value AS nvarchar(4000)), '') \
+             FROM sys.columns c \
+             JOIN sys.types t ON t.user_type_id = c.user_type_id \
+             JOIN sys.tables tb ON tb.object_id = c.object_id \
+             JOIN sys.schemas s ON s.schema_id = tb.schema_id \
+             LEFT JOIN sys.extended_properties ep ON ep.major_id = c.object_id \
+                  AND ep.minor_id = c.column_id AND ep.name = 'MS_Description' \
+             WHERE s.name = '{sch}' AND tb.name = '{tbl}' \
+             ORDER BY c.column_id"
+        ),
+    )?;
+
+    // ── 主键列（按序）───────────────────────────────────────
+    let pk_rows = meta_rows_or_empty(
+        tg,
+        &format!(
+            "SELECT col.name FROM sys.indexes i \
+             JOIN sys.tables tb ON tb.object_id = i.object_id \
+             JOIN sys.schemas s ON s.schema_id = tb.schema_id \
+             JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
+             JOIN sys.columns col ON col.object_id = ic.object_id AND col.column_id = ic.column_id \
+             WHERE i.is_primary_key = 1 AND s.name = '{sch}' AND tb.name = '{tbl}' \
+             ORDER BY ic.key_ordinal"
+        ),
+    );
+    let pk: Vec<String> = pk_rows.into_iter().filter_map(|r| r.first().cloned()).collect();
+
+    // ── 唯一约束（名称 + 列 CSV，按 key_ordinal 串接）─────────
+    // 与索引查询统一成 [名称, 标志, 列] 三列行（标志这里用不上，留空）
+    let uq = grouped_index_meta(
+        tg,
+        &format!(
+            "SELECT kc.name, '', col.name FROM sys.key_constraints kc \
+             JOIN sys.tables tb ON tb.object_id = kc.parent_object_id \
+             JOIN sys.schemas s ON s.schema_id = tb.schema_id \
+             JOIN sys.indexes i ON i.object_id = kc.parent_object_id AND i.name = kc.name \
+             JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
+             JOIN sys.columns col ON col.object_id = ic.object_id AND col.column_id = ic.column_id \
+             WHERE kc.type = 'UQ' AND s.name = '{sch}' AND tb.name = '{tbl}' \
+             ORDER BY kc.name, ic.key_ordinal"
+        ),
+    );
+
+    // ── 普通索引（非主键、非唯一约束）────────────────────────
+    // [名称, 唯一0/1, 列名]，与唯一约束共用 grouped_index_meta
+    let idx = grouped_index_meta(
+        tg,
+        &format!(
+            "SELECT i.name, CAST(i.is_unique AS varchar), col.name FROM sys.indexes i \
+             JOIN sys.tables tb ON tb.object_id = i.object_id \
+             JOIN sys.schemas s ON s.schema_id = tb.schema_id \
+             JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
+             JOIN sys.columns col ON col.object_id = ic.object_id AND col.column_id = ic.column_id \
+             WHERE i.is_primary_key = 0 AND i.is_unique_constraint = 0 AND i.type > 0 \
+               AND i.name IS NOT NULL AND s.name = '{sch}' AND tb.name = '{tbl}' \
+             ORDER BY i.name, ic.key_ordinal"
+        ),
+    );
+
+    // ── 外键 ────────────────────────────────────────────────
+    let fk = grouped_fk_meta(
+        tg,
+        &format!(
+            "SELECT fk.name, fc.name, rs.name, rt.name, pc.name, \
+                  fk.delete_referential_action_desc, fk.update_referential_action_desc, fkc.constraint_column_id \
+             FROM sys.foreign_keys fk \
+             JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id \
+             JOIN sys.tables tb ON tb.object_id = fk.parent_object_id \
+             JOIN sys.schemas s ON s.schema_id = tb.schema_id \
+             JOIN sys.columns fc ON fc.object_id = fkc.parent_object_id AND fc.column_id = fkc.parent_column_id \
+             JOIN sys.tables rt ON rt.object_id = fkc.referenced_object_id \
+             JOIN sys.schemas rs ON rs.schema_id = rt.schema_id \
+             JOIN sys.columns pc ON pc.object_id = fkc.referenced_object_id AND pc.column_id = fkc.referenced_column_id \
+             WHERE s.name = '{sch}' AND tb.name = '{tbl}' \
+             ORDER BY fk.name, fkc.constraint_column_id"
+        ),
+    );
+
+    // ── 检查约束 ────────────────────────────────────────────
+    let chk: Vec<Vec<String>> = meta_rows_or_empty(
+        tg,
+        &format!(
+            "SELECT cc.name, cc.definition FROM sys.check_constraints cc \
+             JOIN sys.tables tb ON tb.object_id = cc.parent_object_id \
+             JOIN sys.schemas s ON s.schema_id = tb.schema_id \
+             WHERE s.name = '{sch}' AND tb.name = '{tbl}' ORDER BY cc.name"
+        ),
+    );
+
+    // ── 表注释 ──────────────────────────────────────────────
+    let table_comment = meta_rows_or_empty(
+        tg,
+        &format!(
+            "SELECT COALESCE(ep.value, '') FROM sys.tables tb \
+             JOIN sys.schemas s ON s.schema_id = tb.schema_id \
+             LEFT JOIN sys.extended_properties ep ON ep.major_id = tb.object_id \
+                  AND ep.minor_id = 0 AND ep.name = 'MS_Description' \
+             WHERE s.name = '{sch}' AND tb.name = '{tbl}'"
+        ),
+    )
+    .into_iter()
+    .next()
+    .and_then(|r| r.first().cloned())
+    .unwrap_or_default();
+
+    Ok(mssql_build_meta(col_rows, pk, uq, idx, fk, chk, table_comment))
+}
+
+/// 把 `[名称, 标志, 列名]` 的多行（同名多列，查询已按名称+序号排序）聚合成
+/// `[名称, 标志, 列CSV]`。唯一约束调用方标志恒为空串，索引调用方标志是 is_unique。
+fn grouped_index_meta(tg: &backend::Target, sql: &str) -> Vec<Vec<String>> {
+    let rows = meta_rows_or_empty(tg, sql);
+    let mut order: Vec<String> = Vec::new();
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut flag: HashMap<String, String> = HashMap::new();
+    for r in rows {
+        if r.len() < 3 {
+            continue;
+        }
+        let name = r[0].clone();
+        if !order.contains(&name) {
+            order.push(name.clone());
+            flag.insert(name.clone(), r[1].clone());
+        }
+        let col = r[2].trim();
+        if !col.is_empty() {
+            map.entry(name).or_default().push(col.to_string());
+        }
+    }
+    order
+        .into_iter()
+        .map(|name| {
+            let csv = map.remove(&name).unwrap_or_default().join(", ");
+            let f = flag.remove(&name).unwrap_or_default();
+            vec![name, f, csv]
+        })
+        .collect()
+}
+
+/// 外键「名称 + 本表列 + 引用列」多行拼成 CSV 的一行。
+fn grouped_fk_meta(tg: &backend::Target, sql: &str) -> Vec<Vec<String>> {
+    let rows = meta_rows_or_empty(tg, sql);
+    let mut order: Vec<String> = Vec::new();
+    let mut locals: HashMap<String, Vec<String>> = HashMap::new();
+    let mut refs: HashMap<String, Vec<String>> = HashMap::new();
+    let mut head: HashMap<String, Vec<String>> = HashMap::new();
+    for r in rows {
+        if r.len() < 8 {
+            continue;
+        }
+        let name = r[0].clone();
+        if !order.contains(&name) {
+            order.push(name.clone());
+            head.insert(name.clone(), vec![r[2].clone(), r[3].clone(), r[5].clone(), r[6].clone()]);
+        }
+        locals.entry(name.clone()).or_default().push(r[1].clone());
+        refs.entry(name).or_default().push(r[4].clone());
+    }
+    order
+        .into_iter()
+        .map(|name| {
+            let h = head.remove(&name).unwrap_or_default();
+            vec![
+                name.clone(),
+                locals.remove(&name).unwrap_or_default().join(", "),
+                h[0].clone(), // 引用模式
+                h[1].clone(), // 引用表
+                refs.remove(&name).unwrap_or_default().join(", "),
+                h[2].clone(), // 删除动作
+                h[3].clone(), // 更新动作
+            ]
+        })
+        .collect()
+}
+
+/// Oracle：走 `ALL_*` 数据字典。模式即 owner（登录用户或指定用户），
+/// 与结构同步共用 [`oracle_build_meta`]。标识符大小写按 Oracle 惯例匹配（非引号对象存大写）。
+fn read_oracle_design(
+    tg: &backend::Target,
+    schema: &str,
+    table: &str,
+) -> Result<DesignMeta, String> {
+    let owner = sql_literal(if schema.trim().is_empty() { "" } else { schema.trim() });
+    let tbl = sql_literal(table);
+    // owner 为空按当前登录用户（USER）；否则大小写按 Oracle 字典惯例存大写。
+    let upper_owner = if owner.is_empty() {
+        "USER".to_string()
+    } else {
+        format!("UPPER('{owner}')")
+    };
+    let owner_pred = format!("c.OWNER = {upper_owner}");
+
+    // ── 列 ──────────────────────────────────────────────────
+    let col_rows = meta_rows(
+        tg,
+        &format!(
+            // DATA_DEFAULT 是 LONG，纯 Rust 驱动读不了；用 Oracle 12c 内联
+            // WITH FUNCTION 把每列的 LONG 默认值取进 VARCHAR2（PL/SQL 里
+            // LONG→VARCHAR2 赋值允许，SQL 里不行），返回给驱动当普通列拿。
+            "WITH FUNCTION default_of(p_owner VARCHAR2, p_table VARCHAR2, p_col VARCHAR2) \
+             RETURN VARCHAR2 IS v VARCHAR2(4000); \
+             BEGIN SELECT DATA_DEFAULT INTO v FROM ALL_TAB_COLUMNS \
+                    WHERE OWNER = p_owner AND TABLE_NAME = p_table AND COLUMN_NAME = p_col; \
+                    RETURN TRIM(v); EXCEPTION WHEN OTHERS THEN RETURN NULL; END; \
+             SELECT c.COLUMN_NAME, c.DATA_TYPE, \
+             CASE WHEN c.DATA_TYPE IN ('VARCHAR2','VARCHAR','NVARCHAR2','CHAR','NCHAR','RAW') \
+                  THEN TO_CHAR(CASE WHEN c.CHAR_LENGTH > 0 THEN c.CHAR_LENGTH ELSE c.DATA_LENGTH END) \
+                  WHEN c.DATA_TYPE IN ('NUMBER','FLOAT','BINARY_FLOAT','BINARY_DOUBLE') AND c.DATA_PRECISION IS NOT NULL \
+                  THEN TO_CHAR(c.DATA_PRECISION) \
+                  WHEN c.DATA_TYPE LIKE 'TIMESTAMP%' AND c.DATA_SCALE IS NOT NULL \
+                  THEN TO_CHAR(c.DATA_SCALE) \
+                  ELSE '' END, \
+             CASE WHEN c.DATA_TYPE IN ('NUMBER','FLOAT') AND c.DATA_SCALE IS NOT NULL AND c.DATA_SCALE > 0 \
+                  THEN TO_CHAR(c.DATA_SCALE) ELSE '' END, \
+             c.NULLABLE, COALESCE(cc.COMMENTS, ''), \
+             default_of(c.OWNER, c.TABLE_NAME, c.COLUMN_NAME) AS col_default, \
+             COALESCE(i.IDENTITY_COLUMN, 'NO') \
+             FROM ALL_TAB_COLUMNS c \
+             LEFT JOIN ALL_COL_COMMENTS cc ON cc.OWNER = c.OWNER AND cc.TABLE_NAME = c.TABLE_NAME \
+                  AND cc.COLUMN_NAME = c.COLUMN_NAME \
+             LEFT JOIN ALL_TAB_COLS i ON i.OWNER = c.OWNER AND i.TABLE_NAME = c.TABLE_NAME \
+                  AND i.COLUMN_NAME = c.COLUMN_NAME \
+             WHERE {owner_pred} AND UPPER(c.TABLE_NAME) = UPPER('{tbl}') \
+             ORDER BY c.COLUMN_ID"
+        ),
+    )?;
+
+    // ── 约束（P 主键 / U 唯一 / R 外键 / C 检查）──────────────
+    let con_rows = meta_rows_or_empty(
+        tg,
+        &format!(
+            "SELECT ac.CONSTRAINT_NAME, ac.CONSTRAINT_TYPE, \
+                  COALESCE(ac.SEARCH_CONDITION_VC, ''), COALESCE(rt.TABLE_NAME, ''), \
+                  COALESCE(ac.DELETE_RULE, '') \
+             FROM ALL_CONSTRAINTS ac \
+             LEFT JOIN ALL_CONSTRAINTS arc ON arc.OWNER = ac.R_OWNER AND arc.CONSTRAINT_NAME = ac.R_CONSTRAINT_NAME \
+             LEFT JOIN ALL_TABLES rt ON rt.OWNER = arc.OWNER AND rt.TABLE_NAME = arc.TABLE_NAME \
+             WHERE ac.OWNER = {upper_owner} AND UPPER(ac.TABLE_NAME) = UPPER('{tbl}') \
+             ORDER BY ac.CONSTRAINT_NAME"
+        ),
+    );
+
+    // 约束列（按 POSITION 排序）：本表列 + 外键引用的列（靠 R_CONSTRAINT_NAME 关联）
+    let cons_col_rows = meta_rows_or_empty(
+        tg,
+        &format!(
+            "SELECT acc.CONSTRAINT_NAME, acc.COLUMN_NAME, TO_CHAR(acc.POSITION), \
+                  COALESCE(racc.COLUMN_NAME, '') \
+             FROM ALL_CONS_COLUMNS acc \
+             LEFT JOIN ALL_CONSTRAINTS ac ON ac.OWNER = acc.OWNER AND ac.CONSTRAINT_NAME = acc.CONSTRAINT_NAME \
+             LEFT JOIN ALL_CONSTRAINTS arc ON arc.OWNER = ac.R_OWNER AND arc.CONSTRAINT_NAME = ac.R_CONSTRAINT_NAME \
+             LEFT JOIN ALL_CONS_COLUMNS racc ON racc.OWNER = arc.OWNER AND racc.CONSTRAINT_NAME = arc.CONSTRAINT_NAME \
+                  AND racc.POSITION = acc.POSITION \
+             WHERE acc.OWNER = {upper_owner} \
+               AND UPPER(acc.TABLE_NAME) = UPPER('{tbl}') \
+             ORDER BY acc.CONSTRAINT_NAME, acc.POSITION"
+        ),
+    );
+
+    // ── 索引（排除约束支撑的）────────────────────────────────
+    let idx_rows = meta_rows_or_empty(
+        tg,
+        &format!(
+            "SELECT ai.INDEX_NAME, ai.UNIQUENESS, aic.COLUMN_NAME FROM ALL_INDEXES ai \
+             JOIN ALL_IND_COLUMNS aic ON aic.INDEX_OWNER = ai.OWNER AND aic.INDEX_NAME = ai.INDEX_NAME \
+             WHERE ai.TABLE_OWNER = {upper_owner} AND UPPER(ai.TABLE_NAME) = UPPER('{tbl}') \
+               AND ai.CONSTRAINT_TYPE IS NULL \
+             ORDER BY ai.INDEX_NAME, aic.COLUMN_POSITION"
+        ),
+    );
+
+    let table_comment = meta_rows_or_empty(
+        tg,
+        &format!(
+            "SELECT COALESCE(COMMENTS, '') FROM ALL_TAB_COMMENTS \
+             WHERE OWNER = {upper_owner} AND UPPER(TABLE_NAME) = UPPER('{tbl}')"
+        ),
+    )
+    .into_iter()
+    .next()
+    .and_then(|r| r.first().cloned())
+    .unwrap_or_default();
+
+    Ok(oracle_build_meta(
+        col_rows,
+        con_rows,
+        cons_col_rows,
+        idx_rows,
+        table_comment,
+    ))
+}
+
+/// 把 Oracle 数据字典行折成整张表设计。纯函数，行契约见 [`read_oracle_design`] 的 SELECT。
+///
+/// - `cols`：`[名, 类型, 长度, 小数位, 可空Y/N, 注释, 默认, 标识YES/NO]`
+/// - `cons`：`[约束名, 类型P/U/R/C, 检查表达式, 引用表名, 删除动作]`
+/// - `cons_cols`：`[约束名, 本表列, 序号, 引用列]`
+fn oracle_build_meta(
+    cols: Vec<Vec<String>>,
+    cons: Vec<Vec<String>>,
+    cons_cols: Vec<Vec<String>>,
+    idx: Vec<Vec<String>>,
+    table_comment: String,
+) -> DesignMeta {
+    let mut meta = DesignMeta::default();
+    // 约束列先按名聚合成 CSV（本表列 + 外键引用的列）
+    let mut local_cols: HashMap<String, Vec<String>> = HashMap::new();
+    let mut ref_cols: HashMap<String, Vec<String>> = HashMap::new();
+    for r in &cons_cols {
+        if r.len() < 2 {
+            continue;
+        }
+        local_cols.entry(r[0].clone()).or_default().push(r[1].clone());
+        if r.len() >= 4 && !r[3].is_empty() {
+            ref_cols.entry(r[0].clone()).or_default().push(r[3].clone());
+        }
+    }
+    let csv = |m: &mut HashMap<String, Vec<String>>, k: &str| {
+        m.remove(k).unwrap_or_default().join(", ")
+    };
+
+    for r in cols {
+        if r.len() < 8 {
+            continue;
+        }
+        let auto_inc = r[7].eq_ignore_ascii_case("YES");
+        meta.cols.push(DesignCol {
+            name: r[0].clone(),
+            ty: oracle_col_type(&r[1], &r[2], &r[3]),
+            len: String::new(),
+            dec: String::new(),
+            not_null: r[4].eq_ignore_ascii_case("N"),
+            pk: false,
+            auto_inc,
+            comment: r[5].clone(),
+            // 标识列的 DATA_DEFAULT 是内部序列的 nextval，不是用户默认值，清空避免回写
+            default: if auto_inc { String::new() } else { oracle_default_expr(&r[6]) },
+            collation: String::new(),
+            identity: String::new(),
+            gen_expr: String::new(),
+            gen_kind: String::new(),
+        });
+    }
+
+    // 约束：主键 / 唯一 / 外键 / 检查
+    let mut pk_names: HashSet<String> = HashSet::new();
+    for r in cons {
+        if r.len() < 5 {
+            continue;
+        }
+        let name = r[0].clone();
+        match r[1].trim() {
+            "P" => {
+                for c in csv(&mut local_cols, &name).split(',') {
+                    let c = c.trim();
+                    if !c.is_empty() {
+                        pk_names.insert(c.to_string());
+                    }
+                }
+            }
+            "U" => meta.uniques.push(DesignPair {
+                name: name.clone(),
+                value: csv(&mut local_cols, &name),
+                ..Default::default()
+            }),
+            "R" => meta.fks.push(DesignForeignKey {
+                name: name.clone(),
+                columns: csv(&mut local_cols, &name),
+                ref_schema: String::new(),
+                ref_table: r[3].clone(),
+                ref_columns: csv(&mut ref_cols, &name),
+                on_delete: fk_action_ss(&r[4]),
+                on_update: "NO ACTION".into(),
+                comment: String::new(),
+            }),
+            "C" => {
+                let expr = strip_redundant_parens(r[2].trim()).to_string();
+                // Oracle 的 NOT NULL 会以系统生成的 C 约束出现，字段级 not_null 已承载，
+                // 不再作为独立检查（否则「检查」页与「字段」页重复、回写还会撞 NOT NULL）。
+                if expr.to_ascii_uppercase().contains("IS NOT NULL") {
+                    continue;
+                }
+                meta.checks.push(DesignPair {
+                    name,
+                    value: expr,
+                    ..Default::default()
+                });
+            }
+            _ => {}
+        }
+    }
+    for c in &mut meta.cols {
+        c.pk = pk_names.contains(&c.name);
+    }
+
+    // 索引（约束支撑的已在 CONSTRAINT_TYPE IS NULL 处排除）
+    let mut idx_order: Vec<String> = Vec::new();
+    let mut idx_map: HashMap<String, DesignIndex> = HashMap::new();
+    for r in idx {
+        if r.len() < 3 {
+            continue;
+        }
+        let name = r[0].clone();
+        let entry = idx_map.entry(name.clone()).or_insert_with(|| {
+            idx_order.push(name.clone());
+            DesignIndex {
+                name: name.clone(),
+                unique: r[1].eq_ignore_ascii_case("UNIQUE"),
+                ..Default::default()
+            }
+        });
+        let col = r[2].trim();
+        if col.is_empty() {
+            continue;
+        }
+        let mut f = IndexField::make(col, "");
+        f.collate_schema.clear();
+        f.collation.clear();
+        f.opclass_schema.clear();
+        f.opclass.clear();
+        entry.fields.push(f);
+    }
+    meta.indexes = idx_order
+        .into_iter()
+        .filter_map(|n| idx_map.remove(&n))
+        .filter(|i| !i.fields.is_empty())
+        .collect();
+
+    meta.options.comment = table_comment;
+    meta
+}
+
+/// Oracle 列类型：把长度 / 小数位并进类型串（`VARCHAR2(n)` / `NUMBER(p,s)`），
+/// 与 [`DesignCol`] 的 `ty` 直存全类型口径一致（Oracle 无 MySQL 式独立 len 回写路径）。
+fn oracle_col_type(ty: &str, len: &str, dec: &str) -> String {
+    let ty = ty.trim();
+    let len = len.trim();
+    if len.is_empty() || ty.contains('(') {
+        return ty.to_string();
+    }
+    let dec = dec.trim();
+    if dec.is_empty() {
+        format!("{ty}({len})")
+    } else {
+        format!("{ty}({len},{dec})")
+    }
+}
+
+/// Oracle 默认值（LONG→VARCHAR2）常带换行 / 尾随空白（服务端按行存），
+/// 压成单行、去尾分号，供回写与比较。
+fn oracle_default_expr(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches(';').trim().to_string()
+}
+
+
 /// `AS` 要在引号外才算头部（视图名可带引号，正文里也有 `x AS y` 这种别名）。
 fn strip_create_view(raw: &str) -> String {
     let head = raw.trim_start();
@@ -4616,6 +5377,20 @@ struct DesignOptions {
     engine: String,
     /// ClickHouse 排序键（原样进 `ORDER BY …`；空 → 回退主键列，再无则 `tuple()`）
     order_by: String,
+    /// 表类型：0 = 常规、1 = 外部表、2 = 分区表。新建表设计器从「新建表 ▸」
+    /// 三个子项预设；编辑已有表由反查按 relkind（PG 'f'/'p'）/ PARTITIONS
+    /// （MySQL）回填，增量 ALTER 按类型发关键字；改类型仍不支持（有守卫）。
+    table_kind: usize,
+    /// 外部表（PG 的 CREATE FOREIGN TABLE）：远端服务器名（SERVER 子句）。
+    foreign_server: String,
+    /// 外部表的 OPTIONS 正文，原样进 `OPTIONS (…)`；形如 `key 'value', …`。
+    foreign_options: String,
+    /// 分区表：分区策略，取值 range / list / hash（空 = 未选，保存时挡下）。
+    partition_strategy: String,
+    /// 分区表：分区键表达式，进 `PARTITION BY {策略} ({键})`。
+    partition_key: String,
+    /// 分区表：分区个数，仅 MySQL 的 `PARTITIONS n` 用到（PG 分区靠子表，不写个数）。
+    partition_count: String,
 }
 
 /// 排除约束（仅 PostgreSQL 生成 DDL）：元素串形如 `room WITH =`，
@@ -5249,7 +6024,7 @@ struct TriggerFieldsEditor {
 /// 设计器工作状态，随设计页签存亡（放 [OpenTab] 里，关页签即弃）。
 /// baseline_* 是打开 / 保存时的快照：「已修改 / 无变更」拿工作集跟它比，
 /// SQL 预览页的「之前」与「更改」脚本也从这批基线出发。
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct DesignerState {
     row_selection: Option<DesignRowSelection>,
     type_menu: Option<DesignTypeMenu>,
@@ -5306,8 +6081,8 @@ pub(crate) struct DesignerState {
     pub(crate) baseline_checks: Vec<DesignPair>,
     /// 选项 / 注释子页：填充因子、表空间、表注释
     pub(crate) options: DesignOptions,
-    /// [所有者, 表空间, 继承自, 填充因子, 集群, 表注释]
-    pub(crate) opt_edits: [Option<Entity<InputState>>; 6],
+    /// [所有者, 表空间, 继承自, 填充因子, 集群, 表注释, 外部服务器, 外部选项, 分区键, 分区数]
+    pub(crate) opt_edits: [Option<Entity<InputState>>; 10],
     /// 排除子页（仅 PostgreSQL）：名称 / 元素 / 方法 / 谓词 / 注释
     pub(crate) excludes: Vec<DesignExclude>,
     pub(crate) exclude_edits: Vec<[Option<Entity<InputState>>; 3]>,
@@ -5612,6 +6387,47 @@ fn design_options_validation(options: &DesignOptions) -> Option<String> {
     }
 }
 
+/// 表类型门控 + 校验（新建表设计器）：
+/// - 外部表（1）：只有 PostgreSQL 的 `CREATE FOREIGN TABLE` 接了，其它方言挡下；
+///   PG 的 SERVER 子句是必填项，空名建不出来。
+/// - 分区表（2）：PostgreSQL（`PARTITION BY`）与 MySQL（`PARTITION BY … PARTITIONS n`）
+///   接了，其它方言挡下；分区策略与分区键必填，MySQL 的分区数要能当正整数解析。
+fn design_table_kind_gate(options: &DesignOptions, kind: mock::DbKind) -> Option<String> {
+    let is_pg = matches!(kind, mock::DbKind::PostgreSql);
+    let is_mysql = matches!(kind, mock::DbKind::MySql | mock::DbKind::MariaDb);
+    match options.table_kind {
+        1 => {
+            if !is_pg {
+                return Some("外部表目前只接了 PostgreSQL，其它引擎请在查询页手写 DDL".to_string());
+            }
+            if options.foreign_server.trim().is_empty() {
+                return Some("外部表要填服务器名（CREATE FOREIGN TABLE … SERVER 名）".to_string());
+            }
+            None
+        }
+        2 => {
+            if !is_pg && !is_mysql {
+                return Some("分区表目前只接了 PostgreSQL 与 MySQL，其它引擎请在查询页手写 DDL".to_string());
+            }
+            let strat = options.partition_strategy.trim().to_lowercase();
+            if !matches!(strat.as_str(), "range" | "list" | "hash") {
+                return Some("分区策略要选 range / list / hash".to_string());
+            }
+            if options.partition_key.trim().is_empty() {
+                return Some("分区键不能为空（PARTITION BY 策略 (分区键)）".to_string());
+            }
+            if is_mysql {
+                let n = options.partition_count.trim();
+                if n.is_empty() || n.parse::<u32>().map(|x| x == 0).unwrap_or(true) {
+                    return Some("MySQL 分区表要填正整数的分区数（PARTITIONS n）".to_string());
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// 排除约束门控：仅 PostgreSQL（其它方言填了内容就挡保存）
 fn design_excludes_gate(excludes: &[DesignExclude], kind: mock::DbKind) -> Option<String> {
     if excludes.iter().any(|e| !design_exclude_blank(e))
@@ -5842,12 +6658,13 @@ fn design_fk_same_shape(a: &DesignForeignKey, b: &DesignForeignKey) -> bool {
 fn design_col_alter(
     kind: mock::DbKind,
     qual: &str,
+    alter_kw: &str,
     c: &DesignCol,
     b: &DesignCol,
 ) -> Result<Vec<String>, String> {
     let q = |n: &str| design_quote(kind, n);
     let name = c.name.trim();
-    let alter = |frag: &str| format!("ALTER TABLE {qual}\n  {frag};");
+    let alter = |frag: &str| format!("{alter_kw} {qual}\n  {frag};");
     // 只动了主键勾：表级主键段负责，这里不出 MODIFY（MySQL 的 MODIFY 会重建表）
     let mut no_pk = c.clone();
     no_pk.pk = b.pk;
@@ -5957,6 +6774,33 @@ fn design_col_alter(
                 q(name)
             ))])
         }
+        mock::DbKind::Oracle => {
+            // Oracle 改列走 `MODIFY (列 类型 [DEFAULT …] [NOT NULL])`，没有 ALTER COLUMN 关键字。
+            if !c.identity.is_empty() || !b.identity.is_empty() {
+                return Err(format!("列「{name}」的标识列改动还没接（Oracle）"));
+            }
+            let col = q(name);
+            let mut parts = vec![format!("{col} {}", design_full_type(c))];
+            if !c.default.trim().is_empty() {
+                parts.push(format!("DEFAULT {}", c.default.trim()));
+            } else if !b.default.trim().is_empty() {
+                parts.push("DEFAULT NULL".into());
+            }
+            if c.not_null != b.not_null {
+                parts.push(if c.not_null { "NOT NULL".into() } else { "NULL".into() });
+            }
+            let mut out = vec![alter(&format!("MODIFY ({})", parts.join(" ")))];
+            // 列注释是独立语句：清空写 NULL，不并进 MODIFY
+            if c.comment != b.comment {
+                let lit = if c.comment.trim().is_empty() {
+                    "NULL".to_string()
+                } else {
+                    format!("'{}'", sql_literal(c.comment.trim()))
+                };
+                out.push(format!("COMMENT ON COLUMN {qual}.{col} IS {lit};"));
+            }
+            Ok(out)
+        }
         mock::DbKind::SQLite => Err(format!(
             "SQLite 不能直接改列定义（列「{name}」），要重建表"
         )),
@@ -5964,9 +6808,133 @@ fn design_col_alter(
     }
 }
 
+/// 该表增改的 ALTER 前缀关键字：PG 外部表要用 `ALTER FOREIGN TABLE`，
+/// 其余（常规 / 分区表 / 非 PG）都是普通 `ALTER TABLE`。
+fn design_alter_kw(kind: mock::DbKind, table_kind: usize) -> &'static str {
+    if matches!(kind, mock::DbKind::PostgreSql) && table_kind == 1 {
+        "ALTER FOREIGN TABLE"
+    } else {
+        "ALTER TABLE"
+    }
+}
+
+/// 把 PG `pg_get_partkeydef` 渲染出的 `RANGE (col)` / `LIST (col)` / `HASH ((a+b))`
+/// 拆回（小写策略, 键表达式）。找不到左括号时整串当策略、键留空。
+fn split_partkey(pk: &str) -> (String, String) {
+    let pk = pk.trim();
+    match pk.find('(') {
+        Some(i) => (
+            pk[..i].trim().to_ascii_lowercase(),
+            // 只剥最外层一对括号：`HASH ((a+b))` 的键要留成 `(a+b)`
+            pk[i + 1..]
+                .trim()
+                .strip_suffix(')')
+                .unwrap_or(pk[i + 1..].trim())
+                .trim()
+                .to_string(),
+        ),
+        None => (pk.to_ascii_lowercase(), String::new()),
+    }
+}
+
 /// 真库「保存」实际下发的脚本：把工作集与保存基线的差异翻成可执行 DDL。
 /// 与 SQL 预览的「更改」不同：不出触发器 / 规则的空模板，同名约束改了先删
 /// 后建；方言表达不了的差异返回错误（调用方原样上屏，基线不动）。
+/// SQLite 只支持 `ALTER TABLE ... ADD/DROP/RENAME COLUMN`，改列类型 / NOT NULL / DEFAULT
+/// 都得整表重建（`sqlite.org/lang_altertable.html` 第 7 节给的官方配方）。这里把 ds
+/// 里的当前列清单 + 内联约束（主键 / 外键 / 唯一 / 检查）拼成新表定义，用「建临时表 →
+/// 复制公共列 → 删旧表 → 改名 → 重建索引」五步替换掉整张表，前后各切一次
+/// `PRAGMA foreign_keys`（run_script 若把整个脚本包进事务，这条 PRAGMA 在事务里是
+/// no-op；驱动层负责按逐条下发或按用户脚本模式跑）。
+/// 触发时机：design_apply_statements 遇到 SQLite 且存在同名改定义的列时走这里，其它
+/// 差异（纯加 / 删 / 改名）继续走 ALTER 增量路径。
+fn design_sqlite_rebuild_statements(
+    table: &str,
+    cols: &[DesignCol],
+    baseline: &[DesignCol],
+    options: &DesignOptions,
+    fks: &[DesignForeignKey],
+    uniques: &[DesignPair],
+    checks: &[DesignPair],
+    indexes: &[DesignIndex],
+    triggers: &[DesignTrigger],
+) -> Result<Vec<String>, String> {
+    let q = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
+    let src = table.trim();
+    if src.is_empty() {
+        return Err("先给对象起个名字".to_string());
+    }
+    // 新列集合：非空名去重，与增量路径口径一致
+    let mut names: Vec<String> = Vec::new();
+    for c in cols {
+        let n = c.name.trim();
+        if n.is_empty() {
+            continue;
+        }
+        if names.iter().any(|x| x == n) {
+            return Err(format!("列名「{n}」重复"));
+        }
+        names.push(n.to_string());
+    }
+    if names.is_empty() {
+        return Err("至少要有一列".to_string());
+    }
+    // 新临时表：借用通用 CREATE 拼装，indexes / excludes / rules 传空，避免夹带
+    // CREATE INDEX / CLUSTER / RULE 到临时表上（改名后重建真名索引）。
+    let tmp = format!("_daro_new_{src}");
+    let create = design_create_sql_at(
+        mock::DbKind::SQLite,
+        "",
+        &tmp,
+        "",
+        cols,
+        &[],
+        fks,
+        uniques,
+        checks,
+        options,
+        &[],
+        &[],
+    );
+    // 公共列（新旧都有的）按新表列序复制；旧表独有的列（用户删了）自然不带过去。
+    let common: Vec<&String> = names
+        .iter()
+        .filter(|n| baseline.iter().any(|b| b.name.trim() == n.as_str()))
+        .collect();
+    let mut out = vec!["PRAGMA foreign_keys = OFF;".to_string(), create];
+    if !common.is_empty() {
+        let cols_list = common
+            .iter()
+            .map(|n| q(n))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push(format!(
+            "INSERT INTO {} ({cols_list})\nSELECT {cols_list} FROM {};",
+            q(&tmp),
+            q(src)
+        ));
+    }
+    out.push(format!("DROP TABLE {};", q(src)));
+    out.push(format!(
+        "ALTER TABLE {} RENAME TO {};",
+        q(&tmp),
+        q(src)
+    ));
+    // 索引按当前清单重建（真表名，SQLite 的 design_index_sql_at 不带 schema 前缀）
+    for idx in indexes {
+        if let Some(stmt) = design_index_sql_at(mock::DbKind::SQLite, "", src, idx, cols) {
+            out.push(stmt);
+        }
+    }
+    // 触发器：DROP TABLE 会连它身上的触发器一起删，重建后按现值整批补回
+    // （SQLite 无 CREATE OR REPLACE TRIGGER，旧触发器已随表删除，直接 CREATE 不冲突）。
+    for stmt in design_triggers_sql_at(mock::DbKind::SQLite, "", src, triggers) {
+        out.push(stmt);
+    }
+    out.push("PRAGMA foreign_keys = ON;".to_string());
+    Ok(out)
+}
+
 pub(crate) fn design_apply_statements(
     kind: mock::DbKind,
     schema: &str,
@@ -5978,7 +6946,69 @@ pub(crate) fn design_apply_statements(
     let is_sqlserver = matches!(kind, mock::DbKind::SqlServer);
     let q = |n: &str| design_quote(kind, n);
     let qual = design_qualify(kind, schema, table);
-    let alter = |frag: &str| format!("ALTER TABLE {qual}\n  {frag};");
+    // 打开既有外部 / 分区表时反查已回填 table_kind，增量 ALTER 按类型发关键字。
+    let alter_kw = design_alter_kw(kind, ds.options.table_kind);
+    let alter = |frag: &str| format!("{alter_kw} {qual}\n  {frag};");
+    // 表类型是对象固有属性：改类型要删后重建，增量脚本不接（下拉手滑也挡下）。
+    if ds.options.table_kind != ds.baseline_options.table_kind {
+        return Err("不能改已存在表的表类型（要改类型请先删除再重建）".into());
+    }
+    // ── SQLite：改列定义 / 改主键 / 挪列序 / 改外键·唯一·检查约束都超出 ADD/DROP/RENAME
+    // COLUMN 的能力，走整表重建；纯加列 / 删列 / 改名继续走下面的增量 ALTER（SQLite 原生支持）。
+    if matches!(kind, mock::DbKind::SQLite) {
+        let cname = |n: &DesignCol| n.name.trim().to_string();
+        let redefined = ds.cols.iter().any(|c| {
+            let n = cname(c);
+            !n.is_empty() && ds.baseline.iter().any(|b| cname(b) == n && *b != *c)
+        });
+        let pk_of = |cols: &[DesignCol]| -> Vec<String> {
+            cols.iter()
+                .filter(|c| c.pk && !c.name.trim().is_empty())
+                .map(|c| c.name.trim().to_string())
+                .collect()
+        };
+        let pk_changed = pk_of(&ds.cols) != pk_of(&ds.baseline);
+        let kept_now: Vec<String> = ds
+            .cols
+            .iter()
+            .map(cname)
+            .filter(|n| !n.is_empty() && ds.baseline.iter().any(|b| cname(b) == *n))
+            .collect();
+        let kept_base: Vec<String> = ds
+            .baseline
+            .iter()
+            .map(cname)
+            .filter(|n| !n.is_empty() && ds.cols.iter().any(|c| cname(c) == *n))
+            .collect();
+        let reordered = kept_now != kept_base;
+        let fk_name = |f: &DesignForeignKey| f.name.trim().to_string();
+        let cons_changed = !ds.fks.iter().all(|f| design_fk_blank(f) || {
+            let n = fk_name(f);
+            ds.baseline_fks.iter().any(|b| fk_name(b) == n && *b == *f)
+        }) || !ds.baseline_fks.iter().all(|b| design_fk_blank(b)
+            || ds.fks.iter().any(|f| fk_name(f) == fk_name(b) && *f == *b))
+            || !ds.uniques.iter().all(|u| design_pair_blank(u)
+                || ds.baseline_uniques.iter().any(|b| *b == *u))
+            || !ds.baseline_uniques.iter().all(|b| design_pair_blank(b)
+                || ds.uniques.iter().any(|u| *u == *b))
+            || !ds.checks.iter().all(|c| design_pair_blank(c)
+                || ds.baseline_checks.iter().any(|b| *b == *c))
+            || !ds.baseline_checks.iter().all(|b| design_pair_blank(b)
+                || ds.checks.iter().any(|c| *c == *b));
+        if redefined || pk_changed || reordered || cons_changed {
+            return design_sqlite_rebuild_statements(
+                table,
+                &ds.cols,
+                &ds.baseline,
+                &ds.options,
+                &ds.fks,
+                &ds.uniques,
+                &ds.checks,
+                &ds.indexes,
+                &ds.triggers,
+            );
+        }
+    }
     let mut first: Vec<String> = Vec::new(); // 先删（索引 / 约束 / 主键）
     let mut middle: Vec<String> = Vec::new(); // 列
     let mut last: Vec<String> = Vec::new(); // 后建（主键 / 约束 / 索引 / 表属性）
@@ -5995,7 +7025,7 @@ pub(crate) fn design_apply_statements(
         match ds.baseline.iter().find(|b| col_name(b) == name) {
             None => added.push(c),
             Some(b) if b == c => {}
-            Some(b) => middle.extend(design_col_alter(kind, &qual, c, b)?),
+            Some(b) => middle.extend(design_col_alter(kind, &qual, alter_kw, c, b)?),
         }
     }
     for b in &ds.baseline {
@@ -6039,7 +7069,20 @@ pub(crate) fn design_apply_statements(
                 design_col_sql(kind, c)
             )));
         }
+        // 分区键列删不得：PG / MySQL 都会连分区方案一起崩，提前挡下说人话
+        let part_key = ds.options.partition_key.clone();
+        let is_part_col = |name: &str| -> bool {
+            ds.options.table_kind == 2
+                && !part_key.trim().is_empty()
+                && part_key.split(',').any(|k| {
+                    let k = k.trim().trim_matches('"').trim();
+                    !k.is_empty() && k == name.trim()
+                })
+        };
         for b in &removed {
+            if is_part_col(b.name.trim()) {
+                return Err(format!("「{}」是分区键，分区表不能删除分区键列", b.name.trim()));
+            }
             middle.push(alter(&format!("DROP COLUMN {}", q(b.name.trim()))));
         }
     }
@@ -6053,6 +7096,10 @@ pub(crate) fn design_apply_statements(
     };
     let (pk_now, pk_base) = (pk_of(&ds.cols), pk_of(&ds.baseline));
     if pk_now != pk_base {
+        // PG 外部表没有主键约束（目录里本来就不会反查到 pk）
+        if ds.options.table_kind == 1 {
+            return Err("外部表不支持主键".into());
+        }
         if pk_base.is_empty() {
             last.push(alter(&format!(
                 "ADD PRIMARY KEY ({})",
@@ -6424,13 +7471,31 @@ pub(crate) fn design_apply_statements(
     let (o, ob) = (&ds.options, &ds.baseline_options);
     if o != ob {
         if is_pg {
+            let is_foreign = o.table_kind == 1;
+            // 外部表没有堆存储：填充因子 / 表空间 / 记录模式 / 集群 / 继承都不存在，挡下
+            if is_foreign {
+                for (label, changed) in [
+                    ("填充因子", o.fillfactor != ob.fillfactor),
+                    ("表空间", o.tablespace != ob.tablespace),
+                    ("不记录", o.unlogged != ob.unlogged),
+                    ("集群", o.cluster != ob.cluster),
+                    ("继承自", o.inherit != ob.inherit),
+                ] {
+                    if changed {
+                        return Err(format!("外部表不支持改「{label}」"));
+                    }
+                }
+            }
             if o.comment != ob.comment {
                 let lit = if o.comment.trim().is_empty() {
                     "NULL".to_string()
                 } else {
                     format!("'{}'", sql_literal(o.comment.trim()))
                 };
-                last.push(format!("COMMENT ON TABLE {qual} IS {lit};"));
+                last.push(format!(
+                    "COMMENT ON {} {qual} IS {lit};",
+                    if is_foreign { "FOREIGN TABLE" } else { "TABLE" }
+                ));
             }
             if o.fillfactor != ob.fillfactor {
                 if o.fillfactor.trim().is_empty() {
@@ -6741,7 +7806,9 @@ pub(crate) fn design_col_sql(kind: mock::DbKind, c: &DesignCol) -> String {
     // 的语义都跟着变。json 别名自带二进制序，二进制类型不接受 COLLATE。
     let coll = c.collation.trim();
     if properties.collation && !coll.is_empty() && !coll.eq_ignore_ascii_case("default") {
-        seg.push_str(&format!(" COLLATE {}", q(coll)));
+        // SQL Server 的排序规则名是裸标识符，加引号会「Incorrect syntax near ...」。
+        let rendered = if is_sqlserver { coll.to_string() } else { q(coll) };
+        seg.push_str(&format!(" COLLATE {rendered}"));
     }
     if c.not_null {
         seg.push_str(" NOT NULL");
@@ -6909,6 +7976,34 @@ fn design_create_sql_at(
     let qual = sql_preview::qualify(kind, schema, table);
     // 「不记录」：PG 的 UNLOGGED 表（创建语句头部）
     let unlogged = if is_pg && options.unlogged { "UNLOGGED " } else { "" };
+    // 外部表（PG 的 CREATE FOREIGN TABLE）：没有主键 / 索引 / 外键 / 唯一 / 检查 /
+    // 排除 / 集群这些从属对象，只出列定义 + SERVER + OPTIONS，表注释走
+    // COMMENT ON FOREIGN TABLE。门控已保证这里只有 PG 会走到。
+    if options.table_kind == 1 && is_pg {
+        let mut flines = Vec::new();
+        for c in cols {
+            if c.name.trim().is_empty() {
+                continue;
+            }
+            flines.push(format!("    {}", design_col_sql(kind, c)));
+        }
+        let server = q(options.foreign_server.trim());
+        let opts_txt = options.foreign_options.trim();
+        let options_clause = if opts_txt.is_empty() {
+            String::new()
+        } else {
+            format!("\n  OPTIONS ({opts_txt})")
+        };
+        let mut sql =
+            format!("CREATE FOREIGN TABLE {qual} (\n{}\n) SERVER {server}{options_clause};", flines.join(",\n"));
+        if !options.comment.trim().is_empty() {
+            sql.push_str(&format!(
+                "\nCOMMENT ON FOREIGN TABLE {qual} IS '{}';",
+                sql_literal(options.comment.trim())
+            ));
+        }
+        return sql;
+    }
     let mut lines = Vec::new();
     for c in cols {
         lines.push(format!("    {}", design_col_sql(kind, c)));
@@ -6971,7 +8066,35 @@ fn design_create_sql_at(
             tail.push_str(&format!(" TABLESPACE {ts}"));
         }
     }
-    let mut sql = format!("CREATE TABLE {qual} (\n{}\n){};", lines.join(",\n"), tail);
+    // 分区表（kind=2）：PG 的 `PARTITION BY {策略} ({键})` 紧跟列清单之后、WITH / TABLESPACE 之前；
+    // MySQL 的 `PARTITION BY {策略}({键}) PARTITIONS n` 排在表选项（COMMENT=…）之后。
+    let part = if options.table_kind == 2 {
+        let strat = options.partition_strategy.trim().to_uppercase();
+        let key = options.partition_key.trim();
+        if strat.is_empty() || key.is_empty() {
+            String::new()
+        } else if is_pg {
+            format!(" PARTITION BY {strat} ({key})")
+        } else if is_mysql {
+            let n = options.partition_count.trim();
+            let suffix = if n.is_empty() {
+                String::new()
+            } else {
+                format!(" PARTITIONS {n}")
+            };
+            format!(" PARTITION BY {strat}({key}){suffix}")
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    // 「不记录」只在 PG 生效；非 PG 分支的 unlogged 恒为空串。
+    let mut sql = if is_pg {
+        format!("CREATE {unlogged}TABLE {qual} (\n{}\n){part}{tail};", lines.join(",\n"))
+    } else {
+        format!("CREATE TABLE {qual} (\n{}\n){tail}{part};", lines.join(",\n"))
+    };
     // 参考文本（cameras 屏）的形状：CREATE TABLE 之后紧跟 ALTER TABLE … OWNER
     if is_pg && !owner.is_empty() {
         sql.push_str(&format!("\nALTER TABLE {qual}\n  OWNER TO \"{owner}\";"));
@@ -7617,16 +8740,19 @@ fn stmt_span_at(text: &str, cursor: usize) -> Option<std::ops::Range<usize>> {
 fn execute_query_stmt(
     target: &backend::Target,
     stmt: &str,
-) -> (Option<Vec<Vec<String>>>, Vec<db_types::ColMeta>, Option<String>) {
+) -> (Option<Vec<Vec<String>>>, Vec<db_types::ColMeta>, Option<String>, u128) {
     match target.execute(stmt, target.row_limit()) {
         Ok(out) => {
             let msg = (!out.message.is_empty()).then_some(out.message);
             match out.select {
-                Some(page) => (Some(page.rows), page.columns, msg),
-                None => (None, Vec::new(), msg),
+                Some(page) => {
+                    let fetch_ms = page.fetch_ms;
+                    (Some(page.rows), page.columns, msg, fetch_ms)
+                }
+                None => (None, Vec::new(), msg, 0),
             }
         }
-        Err(e) => (None, Vec::new(), Some(format!("错误：{e}"))),
+        Err(e) => (None, Vec::new(), Some(format!("错误：{e}")), 0),
     }
 }
 
@@ -7646,6 +8772,15 @@ fn mock_query_rows(stmt: &str) -> Vec<Vec<String>> {
 /// 查询消息页 / 摘要页的耗时口径：秒 + 三位小数（参考界面同为 `0.016s`）。
 fn query_secs_text(ms: u128) -> String {
     format!("{:.3}s", ms as f64 / 1000.0)
+}
+
+/// 「获取时间」文案：驱动分时（fetch_ms>0）如实显示，未分时留「—」，不拿总耗时冒充。
+fn fetch_secs_text(ms: u128) -> String {
+    if ms > 0 {
+        query_secs_text(ms)
+    } else {
+        "—".to_string()
+    }
 }
 
 /// 一条语句是否以错误收场（驱动与 mock 的错误文案都以「错误：」开头）。
@@ -7813,6 +8948,7 @@ fn load_table_page(
     let total = rows.len();
     Ok((
         db_types::SelectPage {
+            fetch_ms: 0,
             columns: mock::MOCK_COLUMNS
                 .iter()
                 .map(|m| db_types::ColMeta::new(m.name, m.ty, m.numeric))
@@ -7845,6 +8981,7 @@ pub(crate) fn fetch_table_page(
         let end = (offset + limit).min(page.rows.len());
         let empty = offset >= page.rows.len();
         return Ok(db_types::SelectPage {
+            fetch_ms: 0,
             columns: page.columns,
             rows: if empty { Vec::new() } else { page.rows[offset..end].to_vec() },
             keys: if empty { Vec::new() } else { page.keys[offset..end].to_vec() },
@@ -7862,6 +8999,7 @@ pub(crate) fn fetch_table_page(
         rows[offset..end].to_vec()
     };
     Ok(db_types::SelectPage {
+        fetch_ms: 0,
         columns: mock::MOCK_COLUMNS
             .iter()
             .map(|m| db_types::ColMeta::new(m.name, m.ty, m.numeric))
@@ -7902,6 +9040,7 @@ fn reload_table_page(conn: &mock::Connection, t: &mut OpenTab) -> Result<(), Str
     t.inserted.clear();
     t.undo.clear();
     t.redo.clear();
+    t.undo_last = None;
     if let Some(p) = t.page.as_mut() {
         // 删除 / 筛选后总页数可能变少：页号夹回末页，避免停在一片空白
         let pages = total.div_ceil(p.page_size).max(1);
@@ -7941,6 +9080,7 @@ fn load_page_chunked(
 ) -> Result<db_types::SelectPage, LoadAbort> {
     let base = page_no * size;
     let mut out = db_types::SelectPage {
+        fetch_ms: 0,
         columns: Vec::new(),
         rows: Vec::new(),
         keys: Vec::new(),
@@ -8924,6 +10064,8 @@ struct QueryOutcome {
     /// 非 SELECT 的一句话结果（影响行数 / 错误）；mock 写操作为 None
     message: Option<String>,
     elapsed_ms: u128,
+    /// 「获取时间」：结果取回并物化到内存的耗时（SQLite 真测；其它驱动未分时为 0 → UI 显「—」）
+    fetch_ms: u128,
     /// 网格里当前格（行 × 列）
     cell: (usize, usize),
     /// 结果网格的多选区块（显示坐标；右键 / 复制 / 全选按它取范围）
@@ -9572,6 +10714,8 @@ struct DaroApp {
     tl_aligned: bool,
     /// 界面字体族名（选项 → 常规 → 界面字体），只作用于 `Theme::font_family`。
     ui_font: String,
+    /// 界面语言码（i18n），与全局 `i18n::lang()` 同步；切换菜单改它并落盘。
+    language: String,
     icon_theme: IconTheme,
     /// 菜单条的窗口坐标包围盒（prepaint 时刷新）：区分「按在菜单条上换菜单」
     /// 和「按在别处收起菜单条」——弹层会把触发按钮也算成「外面」。
@@ -9742,6 +10886,12 @@ impl DaroApp {
             .map(|s| s.ui_font.trim().to_string())
             .filter(|f| !f.is_empty())
             .unwrap_or_else(default_ui_font);
+        // 语言：先落到全局再建任何界面，保证首屏就是目标语言。缺档回落中文。
+        let language = store
+            .as_ref()
+            .map(|s| s.language.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .unwrap_or_else(default_language);
         let theme_ix = store
             .as_ref()
             .and_then(|s| palette::find(&s.theme))
@@ -9968,6 +11118,7 @@ impl DaroApp {
             title_drag: false,
             tl_aligned: !cfg!(target_os = "macos"),
             ui_font,
+            language,
             icon_theme,
             menu_bar_bounds: Rc::new(Cell::new(Bounds::default())),
             #[cfg(target_os = "macos")]
@@ -10044,6 +11195,7 @@ impl DaroApp {
             icon_theme: self.icon_theme,
             skipped_version: self.skipped_version.clone(),
             ui_font: self.ui_font.clone(),
+            language: self.language.clone(),
             list_view: self.list_view,
             show_info: self.show_info,
             show_tree: self.show_tree,
@@ -10081,6 +11233,24 @@ impl DaroApp {
     pub(crate) fn set_skipped_version(&mut self, version: String) {
         self.skipped_version = version;
         self.save();
+    }
+
+    /// 切换界面语言：改全局 `i18n`、落到存档、重绘主窗与所有打开的对话框。
+    pub(crate) fn set_language(&mut self, lang: i18n::Lang, cx: &mut Context<Self>) {
+        self.language = lang.code().to_string();
+        i18n::set_lang(lang);
+        self.save();
+        cx.notify();
+    }
+
+    /// 在中文 / English 之间切换（菜单项用）。
+    pub(crate) fn toggle_language(&mut self, cx: &mut Context<Self>) {
+        let next = if i18n::lang() == i18n::Lang::English {
+            i18n::Lang::Chinese
+        } else {
+            i18n::Lang::English
+        };
+        self.set_language(next, cx);
     }
 
     /// 把 daro 的语义色板盖到组件库主题上。组件库的 accent 是 hover 底色、
@@ -10305,13 +11475,33 @@ impl DaroApp {
             .count()
     }
 
-    /// 功能区磁贴的可见性：当前选中的连接没有这一类对象就整格不出现。
-    /// 没选中任何连接时全摆（功能区此时没有引擎上下文可依）。
+    /// 功能区磁贴的可见性：跟「对象面板当前挂的库」的引擎走（见
+    /// [ribbon_engine_conn]），引擎没有的那一类整格不出现；没有任何
+    /// 引擎上下文可依时全摆。
     fn ribbon_tile_shown(&self, ix: usize) -> bool {
-        match (RIBBON[ix].3, self.sel_conn_ix()) {
+        match (RIBBON[ix].3, self.ribbon_engine_conn()) {
             (Some(cat), Some(c)) => catalog::has_category(self.conns[c].kind, cat),
             _ => true,
         }
+    }
+
+    /// 磁贴组跟随的引擎连接：树选中节点所在连接优先；没停在节点上（根 /
+    /// 分组行）时退到唯一一条已连接的连接——树没选中也要与当前激活库的
+    /// 对象组一一对应；多条已连分不清上下文、全未连则没有上下文，返回
+    /// None（磁贴全摆）。
+    fn ribbon_engine_conn(&self) -> Option<usize> {
+        if let Some(c) = self.sel_conn_ix() {
+            return Some(c);
+        }
+        let connected: Vec<usize> = self
+            .conns
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.connected)
+            .map(|(i, _)| i)
+            .collect();
+        // `then_some` 的参数会急切求值，空表取下标会炸；用惰性闭包。
+        (connected.len() == 1).then(|| connected[0])
     }
 
     /// Ribbon 磁贴的选中态：对象分类与工具面板（用户 / 表空间 / 事件）互斥，
@@ -13495,6 +14685,7 @@ impl DaroApp {
         // 真库先拿缓存列占位开页签，取数交给后台（前台取数 = 双击表后整个窗口卡住）
         let page = if remote {
             db_types::SelectPage {
+                fetch_ms: 0,
                 columns: catalog::table_columns(conn, db, schema, obj_name),
                 rows: Vec::new(),
                 keys: Vec::new(),
@@ -13506,6 +14697,7 @@ impl DaroApp {
                 Err(e) => {
                     open_error = Some(e);
                     db_types::SelectPage {
+                        fetch_ms: 0,
                         columns: catalog::table_columns(conn, db, schema, obj_name),
                         rows: Vec::new(),
                         keys: Vec::new(),
@@ -13561,6 +14753,7 @@ impl DaroApp {
                 inserted: Vec::new(),
                 undo: Vec::new(),
                 redo: Vec::new(),
+                undo_last: None,
                 filter: filter::FilterState::default(),
                 page: page_state,
                 load: None,
@@ -13571,6 +14764,9 @@ impl DaroApp {
                 sel: None,
                 col_order: Vec::new(),
                 col_widths: HashMap::new(),
+                grid_zoom: 1.,
+                grid_row_h: T_ROW_H,
+                frozen_cols: 0,
                 scroll: ScrollHandle::new(),
                 notes: None,
                 tx: TxSlot(None),
@@ -13584,6 +14780,9 @@ impl DaroApp {
             {
                 tab.col_order = layout.order;
                 tab.col_widths = layout.widths;
+                tab.grid_zoom = layout.grid_zoom;
+                tab.grid_row_h = layout.grid_row_h;
+                tab.frozen_cols = layout.frozen_cols;
             }
         }
         // 已开过的页签直接切过去；新页签落在当前聚焦窗格
@@ -13784,6 +14983,7 @@ impl DaroApp {
             baseline_row_keys: Arc::default(),
             undo: Vec::new(),
             redo: Vec::new(),
+            undo_last: None,
             inserted: Vec::new(),
             filter: filter::FilterState::default(),
             page: None,
@@ -13795,6 +14995,9 @@ impl DaroApp {
             sel: None,
             col_order: Vec::new(),
             col_widths: HashMap::new(),
+            grid_zoom: 1.,
+            grid_row_h: T_ROW_H,
+            frozen_cols: 0,
             scroll: ScrollHandle::new(),
             notes: None,
             tx: TxSlot(None),
@@ -14058,7 +15261,7 @@ impl DaroApp {
     /// （[DaroApp::finish_new_design_save] 承接）；保存成功前标题就显示「新建表 /
     /// 新建视图 / 新建函数」。obj 记成 usize::MAX 哨兵：目录里没有这一项，
     /// 改名 / 去重等按 obj 配对的逻辑天然不会误命中。
-    fn open_new_designer(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_new_designer(&mut self, act: Act, tkind: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.tool_view = None;
         let Act::Obj(c, d, s, k @ (0 | 1 | 2 | 3), _) = act else {
             return;
@@ -14074,11 +15277,13 @@ impl DaroApp {
         self.next_did += 1;
         let empty = vec![DesignCol::default()];
         // 实体化视图「高级」起始为空白（参考界面新建时所有者 / 表空间都不预填）
-        let opts = if k == 2 {
+        let mut opts = if k == 2 {
             DesignOptions::default()
         } else {
             Self::seed_options(conn.kind)
         };
+        // 表类型预设：只有表分类（k==0）有意义，视图 / 函数恒为常规
+        opts.table_kind = if k == 0 { tkind } else { 0 };
         self.opened.push(OpenTab {
             conn_name: conn.name.clone(),
             db,
@@ -14206,6 +15411,7 @@ impl DaroApp {
             baseline_row_keys: Arc::default(),
             undo: Vec::new(),
             redo: Vec::new(),
+            undo_last: None,
             inserted: Vec::new(),
             filter: filter::FilterState::default(),
             page: None,
@@ -14217,6 +15423,9 @@ impl DaroApp {
             sel: None,
             col_order: Vec::new(),
             col_widths: HashMap::new(),
+            grid_zoom: 1.,
+            grid_row_h: T_ROW_H,
+            frozen_cols: 0,
             scroll: ScrollHandle::new(),
             notes: None,
             tx: TxSlot(None),
@@ -14369,6 +15578,7 @@ impl DaroApp {
             baseline_row_keys: Arc::default(),
             undo: Vec::new(),
             redo: Vec::new(),
+            undo_last: None,
             inserted: Vec::new(),
             filter: filter::FilterState::default(),
             page: None,
@@ -14380,6 +15590,9 @@ impl DaroApp {
             sel: None,
             col_order: Vec::new(),
             col_widths: HashMap::new(),
+            grid_zoom: 1.,
+            grid_row_h: T_ROW_H,
+            frozen_cols: 0,
             scroll: ScrollHandle::new(),
             notes: None,
             tx: TxSlot(None),
@@ -15180,13 +16393,13 @@ impl DaroApp {
             .dropdown_menu(move |menu, _, _| {
                 let me = me_dot.clone();
                 menu
-                    .item(PopupMenuItem::new("输入日期…").on_click({
+                    .item(pmi("输入日期…").on_click({
                         let m = me.clone();
                         move |_, _, app_cx| {
                             m.update(app_cx, |this, cx| this.role_open_date_prompt(role_id, cx));
                         }
                     }))
-                    .item(PopupMenuItem::new("清除（永不过期）").on_click({
+                    .item(pmi("清除（永不过期）").on_click({
                         let m = me.clone();
                         move |_, _, app_cx| {
                             m.update(app_cx, |this, cx| {
@@ -15888,6 +17101,7 @@ impl DaroApp {
             baseline_row_keys: Arc::default(),
             undo: Vec::new(),
             redo: Vec::new(),
+            undo_last: None,
             inserted: Vec::new(),
             filter: filter::FilterState::default(),
             page: None,
@@ -15899,6 +17113,9 @@ impl DaroApp {
             sel: None,
             col_order: Vec::new(),
             col_widths: HashMap::new(),
+            grid_zoom: 1.,
+            grid_row_h: T_ROW_H,
+            frozen_cols: 0,
             scroll: ScrollHandle::new(),
             notes: None,
             tx: TxSlot(None),
@@ -16099,6 +17316,7 @@ impl DaroApp {
             baseline_row_keys: Arc::default(),
             undo: Vec::new(),
             redo: Vec::new(),
+            undo_last: None,
             inserted: Vec::new(),
             filter: filter::FilterState::default(),
             page: None,
@@ -16110,6 +17328,9 @@ impl DaroApp {
             sel: None,
             col_order: Vec::new(),
             col_widths: HashMap::new(),
+            grid_zoom: 1.,
+            grid_row_h: T_ROW_H,
+            frozen_cols: 0,
             scroll: ScrollHandle::new(),
             notes: None,
             tx: TxSlot(None),
@@ -19056,13 +20277,13 @@ impl DaroApp {
             if stmt_may_change_schema(&stmt) {
                 schema_changed = true;
             }
-            let (result, columns, message) = match &target {
+            let (result, columns, message, fetch_ms) = match &target {
                 Some(t) => {
-                    let (result, columns, message) = execute_query_stmt(t, &stmt);
+                    let (result, columns, message, fetch_ms) = execute_query_stmt(t, &stmt);
                     if message.as_deref().is_some_and(|m| m.starts_with("错误：")) {
                         had_error = true;
                     }
-                    (result, columns, message)
+                    (result, columns, message, fetch_ms)
                 }
                 None => {
                     let is_select = query_is_select(&stmt);
@@ -19070,11 +20291,12 @@ impl DaroApp {
                         .iter()
                         .map(|m| db_types::ColMeta::new(m.name, m.ty, m.numeric))
                         .collect();
-                    (is_select.then(|| mock_query_rows(&stmt)), columns, None)
+                    (is_select.then(|| mock_query_rows(&stmt)), columns, None, 0)
                 }
             };
             outcomes.push(QueryOutcome {
                 elapsed_ms: sw.elapsed().as_millis(),
+                fetch_ms,
                 sql: stmt,
                 result,
                 columns,
@@ -19230,9 +20452,10 @@ impl DaroApp {
         let mut outcomes = Vec::with_capacity(stmts.len());
         for stmt in stmts {
             let sw = Instant::now();
-            let (result, columns, message) = execute_query_stmt(&target, &stmt);
+            let (result, columns, message, fetch_ms) = execute_query_stmt(&target, &stmt);
             outcomes.push(QueryOutcome {
                 elapsed_ms: sw.elapsed().as_millis(),
+                fetch_ms,
                 sql: stmt,
                 result,
                 columns,
@@ -19383,18 +20606,22 @@ impl DaroApp {
         }
         let mut outcomes: Vec<QueryOutcome> = Vec::with_capacity(run.runs.len());
         for (stmt, r) in stmts.iter().zip(run.runs) {
-            let (result, columns, message) = match r.result {
+            let (result, columns, message, fetch_ms) = match r.result {
                 Ok(out) => {
                     let msg = (!out.message.is_empty()).then_some(out.message);
                     match out.select {
-                        Some(page) => (Some(page.rows), page.columns, msg),
-                        None => (None, Vec::new(), msg),
+                        Some(page) => {
+                            let fetch_ms = page.fetch_ms;
+                            (Some(page.rows), page.columns, msg, fetch_ms)
+                        }
+                        None => (None, Vec::new(), msg, 0),
                     }
                 }
-                Err(e) => (None, Vec::new(), Some(format!("错误：{e}"))),
+                Err(e) => (None, Vec::new(), Some(format!("错误：{e}")), 0),
             };
             outcomes.push(QueryOutcome {
                 elapsed_ms: r.elapsed_ms,
+                fetch_ms,
                 sql: stmt.clone(),
                 result,
                 columns,
@@ -20966,7 +22193,7 @@ impl DaroApp {
     /// 选项 / 注释子页的常驻编辑器
     /// （[所有者, 表空间, 继承自, 填充因子, 集群, 表注释]）
     fn spawn_option_editors(&mut self, did: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let vals: [String; 6] = {
+        let vals: [String; 10] = {
             let Some(tab) = self.opened.iter().find(|t| t.did == did) else {
                 return;
             };
@@ -20978,9 +22205,13 @@ impl DaroApp {
                 ds.options.fillfactor.clone(),
                 ds.options.cluster.clone(),
                 ds.options.comment.clone(),
+                ds.options.foreign_server.clone(),
+                ds.options.foreign_options.clone(),
+                ds.options.partition_key.clone(),
+                ds.options.partition_count.clone(),
             ]
         };
-        for f in 0..6usize {
+        for f in 0..10usize {
             let exists = {
                 let ds = self
                     .opened
@@ -21009,6 +22240,10 @@ impl DaroApp {
                     2 => ds.options.inherit = text,
                     3 => ds.options.fillfactor = text,
                     4 => ds.options.cluster = text,
+                    6 => ds.options.foreign_server = text,
+                    7 => ds.options.foreign_options = text,
+                    8 => ds.options.partition_key = text,
+                    9 => ds.options.partition_count = text,
                     _ => ds.options.comment = text,
                 }
                 ds.note = None;
@@ -26207,6 +27442,17 @@ impl DaroApp {
             to_hsla(p.accent),
         );
         let hover = to_hsla(p.hover);
+        // 表类型 / 分区信息（新建表设计器从「新建表 ▸」预设，编辑已有表恒为常规）
+        let kind = self
+            .opened
+            .iter()
+            .find(|t| t.did == did)
+            .and_then(|t| self.conns.iter().find(|c| c.name == t.conn_name))
+            .map(|c| c.kind)
+            .unwrap_or(mock::DbKind::PostgreSql);
+        let mysql_flavor = matches!(kind, mock::DbKind::MySql | mock::DbKind::MariaDb);
+        let tk = ds.options.table_kind;
+        let pstrat = ds.options.partition_strategy.clone();
         // 展示值：有常驻编辑器读编辑器，否则读模型
         let val = |f: usize| -> String {
             match ds.opt_edits[f].clone() {
@@ -26417,18 +27663,94 @@ impl DaroApp {
                     .child("不记录"),
             );
 
-        v_flex()
+        // 表类型下拉：常规 / 外部表 / 分区表，哨兵下标 100 写回 options.table_kind
+        let tk_name = match tk {
+            1 => "外部表",
+            2 => "分区表",
+            _ => "常规",
+        };
+        let kind_field = {
+            let me_k = me.clone();
+            self.drop_cell(
+                "dopt-kind".to_string(),
+                tk_name.to_string(),
+                D_FK_PROP_FIELD_W,
+                20.,
+                dark,
+                true,
+                true,
+                pick_menu(
+                    vec![
+                        ("常规".to_string(), "0".to_string()),
+                        ("外部表".to_string(), "1".to_string()),
+                        ("分区表".to_string(), "2".to_string()),
+                    ],
+                    Rc::new(move |value: String, app: &mut App| {
+                        let me = me_k.clone();
+                        me.update(app, move |this, cx| {
+                            this.design_set_option(did, 100, value.clone(), cx)
+                        });
+                    }),
+                ),
+            )
+        };
+        // 分区策略下拉（range / list / hash），哨兵下标 101
+        let strat_field = {
+            let me_s = me.clone();
+            let shown = if pstrat.is_empty() { "（未选）" } else { pstrat.as_str() };
+            self.drop_cell(
+                "dopt-strat".to_string(),
+                shown.to_string(),
+                D_FK_PROP_FIELD_W,
+                20.,
+                dark,
+                true,
+                true,
+                pick_menu(
+                    vec![
+                        ("range".to_string(), "range".to_string()),
+                        ("list".to_string(), "list".to_string()),
+                        ("hash".to_string(), "hash".to_string()),
+                    ],
+                    Rc::new(move |value: String, app: &mut App| {
+                        let me = me_s.clone();
+                        me.update(app, move |this, cx| {
+                            this.design_set_option(did, 101, value.clone(), cx)
+                        });
+                    }),
+                ),
+            )
+        };
+        let fserver = ds.options.foreign_server.clone();
+        let foptions = ds.options.foreign_options.clone();
+        let pkey = ds.options.partition_key.clone();
+        let pcount = ds.options.partition_count.clone();
+        // 外部 / 分区专属行（按表类型显隐）
+        let mut extra: Vec<AnyElement> = Vec::new();
+        if tk == 1 {
+            extra.push(row("外部服务器：", text_field(6, &fserver)).into_any_element());
+            extra.push(row("外部选项：", text_field(7, &foptions)).into_any_element());
+        } else if tk == 2 {
+            extra.push(row("分区策略：", strat_field).into_any_element());
+            extra.push(row("分区键：", text_field(8, &pkey)).into_any_element());
+            if mysql_flavor {
+                extra.push(row("分区数：", text_field(9, &pcount)).into_any_element());
+            }
+        }
+
+        let base = v_flex()
             .size_full()
             .bg(bg)
             .pt(px(10.))
             .pl(px(D_PROP_PAD_L))
             .child(unlogged_cb)
+            .child(row("表类型：", kind_field))
             .child(row("所有者：", combo_field(0, &owner, vec!["postgres"], "owner")))
             .child(row("表空间：", combo_field(1, &tablespace, vec![], "ts")))
             .child(row("继承自：", inherit_field))
             .child(row("填充因子 (%)：", text_field(3, &fillfactor)))
-            .child(row("集群：", cluster_field))
-            .into_any_element()
+            .child(row("集群：", cluster_field));
+        base.children(extra).into_any_element()
     }
 
     /// 打开「继承自」父表勾选浮层：勾选写回 options.inherit（确定才写回）
@@ -26493,6 +27815,9 @@ impl DaroApp {
             match f {
                 0 => ds.options.owner = value,
                 1 => ds.options.tablespace = value,
+                // 表类型（常规 0 / 外部 1 / 分区 2）与分区策略走下拉，用哨兵下标回写模型
+                100 => ds.options.table_kind = value.parse::<usize>().unwrap_or(0),
+                101 => ds.options.partition_strategy = value,
                 _ => {}
             }
             ds.note = None;
@@ -29955,10 +31280,16 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
             }
             self.grid_layout_key(t)
         };
-        let (widths, order_clone) = {
+        let (widths, order_clone, zoom, row_h, frozen) = {
             let t = &mut self.opened[ix];
             t.col_order = order;
-            (t.col_widths.clone(), t.col_order.clone())
+            (
+                t.col_widths.clone(),
+                t.col_order.clone(),
+                t.grid_zoom,
+                t.grid_row_h,
+                t.frozen_cols,
+            )
         };
         if let Some(key) = key {
             self.table_layouts.insert(
@@ -29966,6 +31297,9 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
                 TableLayout {
                     widths,
                     order: order_clone,
+                    grid_zoom: zoom,
+                    grid_row_h: row_h,
+                    frozen_cols: frozen,
                 },
             );
             self.save();
@@ -30591,6 +31925,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
                     t.inserted.clear();
                     t.undo.clear();
                     t.redo.clear();
+                    t.undo_last = None;
                     if let Some(p) = t.page.as_mut() {
                         p.page_no = target;
                         if got < size {
@@ -31162,7 +32497,12 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
                     .and_then(|r| r.get(edit.at.1))
             };
             if cur.is_some_and(|c| *c != value) {
-                t.push_grid_undo();
+                // 同一格连续编辑并入一步撤销：栈顶已是该格的原始态就不再入栈。
+                let at = (edit.at.0, edit.at.1);
+                if !(t.undo_last == Some(at) && !t.undo.is_empty()) {
+                    t.push_grid_undo();
+                }
+                t.undo_last = Some(at);
                 if in_data {
                     if let Some(arc) = Arc::make_mut(&mut t.data).get_mut(order[edit.at.0]) {
                         let row = std::sync::Arc::make_mut(arc);
@@ -31497,9 +32837,31 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
             .map(|t| TableLayout {
                 widths: t.col_widths.clone(),
                 order: t.col_order.clone(),
+                grid_zoom: t.grid_zoom,
+                grid_row_h: t.grid_row_h,
+                frozen_cols: t.frozen_cols,
             });
         let Some(layout) = layout else { return };
         self.table_layouts.insert(key.to_string(), layout);
+        self.save();
+    }
+
+    /// 把当前数据网格的显示态（列宽 / 列序 / 缩放 / 行高 / 冻结）整体写进布局缓存并
+    /// 落盘。「显示 ▸」各外观 setter 共用这一条，保证重开表 / 重启后仍保留。
+    fn persist_grid_display(&mut self, ix: usize) {
+        let Some(t) = self.opened.get(ix) else { return };
+        if t.design || t.query {
+            return;
+        }
+        let Some(key) = self.grid_layout_key(t) else { return };
+        let layout = TableLayout {
+            widths: t.col_widths.clone(),
+            order: t.col_order.clone(),
+            grid_zoom: t.grid_zoom,
+            grid_row_h: t.grid_row_h,
+            frozen_cols: t.frozen_cols,
+        };
+        self.table_layouts.insert(key, layout);
         self.save();
     }
 
@@ -31511,6 +32873,82 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
         let ix = self.active_tab.checked_sub(1)?;
         let t = self.opened.get(ix)?;
         (!t.design && !t.query && !t.cols.is_empty()).then_some(ix)
+    }
+
+    /// 当前激活的「数据网格」页签下标（非设计/查询，且有列）。与 `grid_ready`
+    /// 同口径，但不因正在编辑单元格而失效——「显示 ▸」的网格外观项在编辑中也应可点。
+    fn data_grid_ix(&self) -> Option<usize> {
+        let ix = self.active_tab.checked_sub(1)?;
+        let t = self.opened.get(ix)?;
+        (!t.design && !t.query && !t.cols.is_empty()).then_some(ix)
+    }
+
+    /// 读取当前数据网格的显示参数（缩放 / 行高 / 冻结列），供「显示 ▸」菜单显示勾选态。
+    /// 非数据网格页返回默认值。
+    fn grid_display_state(&self) -> (f32, f32, usize) {
+        self.data_grid_ix()
+            .and_then(|ix| self.opened.get(ix))
+            .map(|t| (t.grid_zoom, t.grid_row_h, t.frozen_cols))
+            .unwrap_or((1., T_ROW_H, 0))
+    }
+
+    /// 「显示 ▸ 缩放 ▸」：设当前数据网格的缩放系数（行高/列宽/字号一起乘）。
+    fn grid_zoom_to(&mut self, z: f32, cx: &mut Context<Self>) {
+        if let Some(ix) = self.data_grid_ix() {
+            self.opened[ix].grid_zoom = z;
+            self.persist_grid_display(ix);
+            cx.notify();
+        }
+    }
+
+    /// 「显示 ▸ 设置行高」：设当前数据网格的基准行高（再乘缩放得有效行高）。
+    fn grid_row_h_to(&mut self, h: f32, cx: &mut Context<Self>) {
+        if let Some(ix) = self.data_grid_ix() {
+            self.opened[ix].grid_row_h = h;
+            self.persist_grid_display(ix);
+            cx.notify();
+        }
+    }
+
+    /// 「显示 ▸ 设置列宽」：把当前激活列的显示宽度写进覆盖表（拖宽列同一条路径）。
+    fn grid_set_col_width(&mut self, w: f32, cx: &mut Context<Self>) {
+        if let Some(ix) = self.data_grid_ix() {
+            let cix = self.opened[ix].cell.1;
+            self.opened[ix].col_widths.insert(cix, w);
+            self.persist_grid_display(ix);
+            cx.notify();
+        }
+    }
+
+    /// 「显示 ▸ 设置列宽 ▸ 自动」：清除当前激活列的宽度覆盖，回到自适应。
+    fn grid_reset_col_width(&mut self, cx: &mut Context<Self>) {
+        if let Some(ix) = self.data_grid_ix() {
+            let cix = self.opened[ix].cell.1;
+            self.opened[ix].col_widths.remove(&cix);
+            self.persist_grid_display(ix);
+            cx.notify();
+        }
+    }
+
+    /// 「显示 ▸ 冻结列」：把当前激活列及其之前的所有显示列钉在左侧。
+    fn grid_freeze_here(&mut self, cx: &mut Context<Self>) {
+        if let Some(ix) = self.data_grid_ix() {
+            let (order, cur) = (self.opened[ix].col_order(), self.opened[ix].cell.1);
+            // 冻结数 = 当前列的显示位序 + 1（找不到时不冻结）
+            let n = order.iter().position(|&c| c == cur).map_or(0, |p| p + 1);
+            self.opened[ix].frozen_cols = n;
+            self.persist_grid_display(ix);
+            cx.notify();
+        }
+    }
+
+    /// 「显示 ▸ 解除所有冻结列」：归零。
+    fn grid_unfreeze(&mut self, cx: &mut Context<Self>) {
+        if let Some(ix) = self.data_grid_ix() {
+            self.opened[ix].frozen_cols = 0;
+            self.persist_grid_display(ix);
+            cx.notify();
+        }
     }
 
     /// Ctrl+A / 「编辑 ▸ 全选」的统一落点：0 号「对象」页全选面板里的可见
@@ -31784,6 +33222,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
         let cur = t.grid_snapshot();
         t.restore_grid_snapshot(snap);
         t.redo.push(cur);
+        t.undo_last = None;
         cx.notify();
     }
 
@@ -31802,6 +33241,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
         let cur = t.grid_snapshot();
         t.restore_grid_snapshot(snap);
         t.undo.push(cur);
+        t.undo_last = None;
         cx.notify();
     }
 
@@ -32014,6 +33454,10 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
         }
         let Some(ix) = self.grid_ready() else { return };
         let t = &mut self.opened[ix];
+        // 移到别的格：打断同格连续编辑的合并链
+        if t.cell != (disp, cix) {
+            t.undo_last = None;
+        }
         // shift + 还没有选区：从当前格扩（不是从点下的格起，否则等于没扩）
         let anchor = match (shift, t.sel) {
             (true, Some(s)) => s.anchor,
@@ -32046,6 +33490,9 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
         }
         let Some(ix) = self.grid_ready() else { return };
         let t = &mut self.opened[ix];
+        if t.cell != (disp, cix) {
+            t.undo_last = None;
+        }
         if !shift && t.sel.is_some_and(|s| s.contains(disp, dc)) {
             t.cell = (disp, cix);
             self.grid_drag = None;
@@ -32075,6 +33522,9 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
         }
         let Some(ix) = self.grid_ready() else { return };
         let t = &mut self.opened[ix];
+        if t.cell.0 != disp {
+            t.undo_last = None;
+        }
         let anchor_row = match (shift, t.sel) {
             (true, Some(s)) => s.anchor.0,
             (true, None) => t.cell.0,
@@ -32658,7 +34108,8 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
             // 网格停在提交前的旧工作集上
             let load = TableLoad::new(false);
             if let Some(t) = self.opened.get_mut(ix) {
-                t.cell.0 = 0;
+                // 失败时不该提前把当前格跳到表头：写回成功由 page_loaded 的 reset_row 归零，
+                // 失败则原地保留（配合「栈内不丢改动」让用户能直接重试 / 撤销）。
                 t.load = Some(load.clone());
             }
             cx.notify();
@@ -32708,6 +34159,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
             t.baseline = t.data.clone();
             t.undo.clear();
             t.redo.clear();
+            t.undo_last = None;
         }
         cx.notify();
     }
@@ -32735,6 +34187,7 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
             // 退回基线 = 整段修改作废，撤销历史也一并清掉
             t.undo.clear();
             t.redo.clear();
+            t.undo_last = None;
             // 筛选面板的应用态刻意保留：参考界面的「刷新」= 重发带 WHERE 的
             // 取数，面板条件不清
             let total = visible_data_order(t).len();
@@ -35447,6 +36900,9 @@ fn ds_cols_of(app: &DaroApp, did: u64) -> Vec<DesignCol> {
     /// 选中还停在连接节点时会自动落到初始库并把路径展开出来。
     fn select_category(&mut self, cat: usize) {
         self.tool_view = None;
+        // 与打开库 / 模式同口径：点分类必须把「对象」页顶到前台，否则清单
+        // 更新了却被当前打开的数据 / 查询页签挡着（表现为时好时坏）。
+        self.focus_object_pane();
         // 没有打开任何库时按钮也要生效：只记住分类，不伪造选中路径、不展开树。
         // 面板按这份分类显示（清单为空），动作条因为没有库上下文仍然全灰。
         self.idle_cat = cat;
@@ -36673,7 +38129,7 @@ impl DaroApp {
                     .h(px(MENU_H))
                     .rounded(px(4.))
                     .text_color(fg)
-                    .label(name)
+                    .label(i18n::tr_cn(name))
                     .when(matches!(slot, BarMenu::Static(4)), |this| this.ml(px(2.)))
                     // 顶栏只要有一个菜单开着，滑到别的菜单就直接换过去
                     // （Windows 菜单栏的常规手感）。
@@ -39471,9 +40927,14 @@ impl DaroApp {
         // 只采样前 T_COL_W_SCAN 行：远程一页 1000 行，逐行量宽每帧都要
         // 跑满整页；采样后宽度也不随翻页抖动。
         let col_w = grid_auto_col_widths(t);
-        // 客户端列序缓存：显示位置 → 原始列下标；列宽按原始下标取缓存值
+        // 「显示 ▸」缩放与行高：默认 z=1 / row_h=T_ROW_H 时与旧版逐像素一致；缩放同时作用
+        // 于行高、列宽与字号，设置行高只改基准行高，两者相乘得有效行高。
+        let z = if t.grid_zoom.is_finite() && t.grid_zoom > 0. { t.grid_zoom } else { 1. };
+        let row_h = if t.grid_row_h.is_finite() && t.grid_row_h > 0. { t.grid_row_h } else { T_ROW_H } * z;
+        let cell_font = px(UI_TEXT_SIZE * z);
+        // 客户端列序缓存：显示位置 → 原始列下标；列宽按原始下标取缓存值（再乘缩放）
         let disp_cols = t.col_order();
-        let width_of = |cix: usize| t.col_width(cix, col_w[cix]);
+        let width_of = |cix: usize| t.col_width(cix, col_w[cix]) * z;
         // 显示序宽度只算一次：总宽、横向虚拟化、每个格子的宽度都从这里取，
         // 免得逐格再做列序 → 原始下标的查表
         let disp_w: Vec<f32> = disp_cols.iter().map(|&c| width_of(c)).collect();
@@ -39548,7 +41009,7 @@ impl DaroApp {
         let (first_row, last_row) = visible_row_window(
             t.scroll.offset().y.as_f32().abs(),
             0.,
-            T_ROW_H,
+            row_h,
             measured_view_h(&t.scroll, self.viewport_h),
             local_rows,
         );
@@ -39793,7 +41254,7 @@ impl DaroApp {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(UI_TEXT_SIZE))
+                                    .text_size(cell_font)
                                     .font_semibold()
                                     .text_color(fg)
                                     .child(col.name.clone()),
@@ -39994,7 +41455,7 @@ impl DaroApp {
             .flex_none()
             .relative()
             .when(first_row > 0, |s| {
-                s.child(div().flex_none().h(px(first_row as f32 * T_ROW_H)))
+                s.child(div().flex_none().h(px(first_row as f32 * row_h)))
             })
             .on_mouse_up(
                 MouseButton::Left,
@@ -40013,7 +41474,7 @@ impl DaroApp {
                 });
                 h_flex()
                     .flex_none()
-                    .h(px(T_ROW_H))
+                    .h(px(row_h))
                     // 新增未应用的行铺淡绿（配合行首 *）
                     .when(is_new, |s| s.bg(new_row))
                     // 当前行铺浅蓝（同列头选区），跟 hover 的浅灰分得开：
@@ -40194,12 +41655,12 @@ impl DaroApp {
                                             })
                                             .child(
                                                 Input::new(&input)
-                                                    .h(px(T_ROW_H - 4.))
+                                                    .h(px(row_h - 4.))
                                                     .appearance(false)
                                                     .bordered(false)
                                                     // 右键交给外层应用菜单，原生菜单不弹
                                                     .context_menu(|menu, _, _| menu)
-                                                    .text_size(px(UI_TEXT_SIZE)),
+                                                    .text_size(cell_font),
                                             ),
                                     )
                             })
@@ -40213,7 +41674,7 @@ impl DaroApp {
                                             .min_w_0()
                                             .max_w_full()
                                             .truncate()
-                                            .text_size(px(UI_TEXT_SIZE))
+                                            .text_size(cell_font)
                                             .text_color(if in_sel || current {
                                                 to_hsla(0xffffff)
                                             } else if na {
@@ -40235,7 +41696,7 @@ impl DaroApp {
                     })
                 }))
             .when(last_row < local_rows, |s| {
-                s.child(div().flex_none().h(px((local_rows - last_row) as f32 * T_ROW_H)))
+                s.child(div().flex_none().h(px((local_rows - last_row) as f32 * row_h)))
             })
             // 空表占位行：没有数据也画一行灰色「(N/A)」，行首槽与当前格按
             // 选中样式铺色，参考界面同款。占位行可直接点选；双击某格 =
@@ -40248,7 +41709,7 @@ impl DaroApp {
                     s.child(
                         h_flex()
                             .flex_none()
-                            .h(px(T_ROW_H))
+                            .h(px(row_h))
                             .border_b_1()
                             .border_color(line)
                             .child(
@@ -40766,6 +42227,222 @@ impl DaroApp {
         let grid_scroll = t.scroll.clone();
         // 固定表头：表头移出竖向滚动，横向随同一 offset.x 平移，与表体列对齐。
         let off_x = t.scroll.offset().x.as_f32().abs();
+        let off_y = t.scroll.offset().y.as_f32().abs();
+
+        // ── 冻结列（「显示 ▸ 冻结列」）────────────────────────────────
+        // 前 `frozen` 个显示列钉在左侧，不随横向滚动移出。做法：在既有「整表横向
+        // 滚动」的网格之上叠一层不透明的固定层（独立 rid 前缀，不与底层冲突），
+        // 贴左覆盖 行首槽 + 前 frozen 列，竖向随 offset.y 平移与表体同步。底层照旧
+        // 滚动全部列，被固定层盖住的左区即呈现为「冻结」。frozen==0 时整层不建，
+        // 默认布局逐像素不变（零回归）。
+        let frozen = t.frozen_cols.min(disp_cols.len());
+        let frozen_head: Option<AnyElement> = (frozen > 0).then(|| {
+            let fw = T_GUTTER_W + disp_w.iter().take(frozen).sum::<f32>();
+            let mut row = h_flex().w(px(fw)).h_full().flex_none();
+            row = row.child(
+                div()
+                    .w(px(T_GUTTER_W))
+                    .h_full()
+                    .flex_none()
+                    .bg(paper)
+                    .border_r_1()
+                    .border_color(line),
+            );
+            for dc in 0..frozen {
+                let cix = disp_cols[dc];
+                let col = &cols[cix];
+                let width = disp_w[dc];
+                let cur = t.cell.1 == cix;
+                let in_sel_cols =
+                    t.sel.is_some_and(|s| { let (_, c0, _, c1) = s.rect(); dc >= c0 && dc <= c1 });
+                let bgc = if cur { head_cur } else if in_sel_cols { head_sel } else { paper };
+                row = row.child(
+                    div()
+                        .id(rid(&format!("fth/{cix}")))
+                        .w(px(width))
+                        .h_full()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .border_r_1()
+                        .border_color(line)
+                        .bg(bgc)
+                        .child(
+                            div()
+                                .h(px(if is_view { head_h } else { T_HEAD_NAME_H }))
+                                .w_full()
+                                .flex_none()
+                                .px(px(7.))
+                                .flex()
+                                .items_center()
+                                .truncate()
+                                .text_size(cell_font)
+                                .font_semibold()
+                                .text_color(fg)
+                                .child(col.name.clone()),
+                        )
+                        .when(!is_view, |s| {
+                            s.child(
+                                div()
+                                    .h(px(T_HEAD_TYPE_H))
+                                    .w_full()
+                                    .flex_none()
+                                    .px(px(7.))
+                                    .flex()
+                                    .items_center()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(ty_fg)
+                                    .child(col.ty.clone()),
+                            )
+                        }),
+                );
+            }
+            row.into_any_element()
+        });
+        let frozen_body: Option<AnyElement> = (frozen > 0).then(|| {
+            let fw = T_GUTTER_W + disp_w.iter().take(frozen).sum::<f32>();
+            let mut body = v_flex().w(px(fw)).flex_none();
+            if first_row > 0 {
+                body = body.child(div().flex_none().h(px(first_row as f32 * row_h)));
+            }
+            for disp in page_start + first_row..page_start + last_row {
+                let is_new = disp >= existing;
+                let data_row = order.as_ref().filter(|_| !is_new).map_or(disp, |o| o[disp]);
+                let selected = t.cell.0 == disp;
+                let row_tint = selected && !multi_sel;
+                let in_sel_rows =
+                    t.sel.is_some_and(|s| { let (r0, _, r1, _) = s.rect(); disp >= r0 && disp <= r1 });
+                let mut r = h_flex()
+                    .flex_none()
+                    .h(px(row_h))
+                    .when(is_new, |s| s.bg(new_row))
+                    .when(row_tint, |s| s.bg(head_sel))
+                    .border_b_1()
+                    .border_color(line);
+                r = r.child(
+                    div()
+                        .id(rid(&format!("frowgutter/{disp}")))
+                        .w(px(T_GUTTER_W))
+                        .h_full()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .border_r_1()
+                        .border_color(line)
+                        .when(in_sel_rows && !selected, |s| s.bg(head_sel))
+                        .when(selected, |s| s.bg(head_cur))
+                        .when(is_new, |s| {
+                            s.child(
+                                div()
+                                    .text_size(px(9.))
+                                    .text_color(to_hsla(accent))
+                                    .child("*"),
+                            )
+                        }),
+                );
+                for dc in 0..frozen {
+                    let cix = disp_cols[dc];
+                    let width = disp_w[dc];
+                    let current = t.cell == (disp, cix);
+                    let in_sel = t.sel.is_some_and(|s| s.contains(disp, dc));
+                    let editing =
+                        self.cell_editing.as_ref().is_some_and(|e| e.at == (disp, cix));
+                    let value = if is_new {
+                        t.inserted.get(disp - existing).and_then(|row| row.get(cix))
+                    } else {
+                        t.data.get(data_row).and_then(|row| row.get(cix))
+                    }
+                    .map(|s| s.as_str().to_string())
+                    .unwrap_or_default();
+                    let na = is_new && value.is_empty();
+                    let changed = !is_new && rows_changed && {
+                        let base_row = if same_order {
+                            Some(data_row)
+                        } else {
+                            base_of
+                                .as_ref()
+                                .and_then(|b| b.get(data_row).copied().flatten())
+                        };
+                        base_row.is_some_and(|bi| {
+                            t.baseline.get(bi).and_then(|b| b.get(cix))
+                                != t.data.get(data_row).and_then(|r| r.get(cix))
+                        })
+                    };
+                    let cellbg = if current {
+                        cur_cell
+                    } else if in_sel {
+                        sel_cell
+                    } else if changed {
+                        dirty_cell
+                    } else if is_new {
+                        new_row
+                    } else if row_tint {
+                        head_sel
+                    } else {
+                        bg
+                    };
+                    let disp_text = if na { "(N/A)".to_string() } else { value.clone() };
+                    r = r.child(
+                        div()
+                            .id(rid(&format!("fcell/{disp}/{cix}")))
+                            .w(px(width))
+                            .h_full()
+                            .flex_none()
+                            .px(px(7.))
+                            .flex()
+                            .items_center()
+                            .truncate()
+                            .border_r_1()
+                            .border_color(line)
+                            .cursor_pointer()
+                            .bg(cellbg)
+                            .text_size(cell_font)
+                            .text_color(if current || in_sel {
+                                to_hsla(0xffffff)
+                            } else {
+                                fg
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    if editing {
+                                        cx.stop_propagation();
+                                        return;
+                                    }
+                                    this.grid_cell_press(disp, dc, cix, ev.modifiers.shift, cx);
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    if !editing {
+                                        this.grid_cell_right_press(disp, dc, cix, ev.modifiers.shift, cx);
+                                    }
+                                }),
+                            )
+                            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                                if ev.dragging() {
+                                    this.grid_cell_hover(disp, dc, cx);
+                                }
+                            }))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                if this.is_cell_double_click((disp, cix)) {
+                                    this.start_cell_edit(disp, cix, window, cx);
+                                }
+                                cx.notify();
+                            }))
+                            .test_support()
+                            .child(disp_text),
+                    );
+                }
+                body = body.child(r);
+            }
+            body.into_any_element()
+        });
+        let frozen_w: f32 =
+            (frozen > 0).then(|| T_GUTTER_W + disp_w.iter().take(frozen).sum::<f32>()).unwrap_or(0.);
 
         v_flex()
             .id("table-page")
@@ -40897,6 +42574,48 @@ impl DaroApp {
                         // 否则覆盖层会作为滚动内容一起被滚走。
                         .vertical_scrollbar(&t.scroll),
                     )
+                    // 冻结层：贴左覆盖「行首槽 + 前 frozen 列」，横向不随 offset.x 走，
+                    // 竖向随 offset.y 平移与表体同步。不透明底色把底层滚动的同区列盖掉，
+                    // 呈现为「钉住」。独立 rid（fth / frowgutter / fcell），不与底层冲突。
+                    .when(frozen > 0, |s| {
+                        let s = s.child(
+                            div()
+                                .id("grid-frozen-head")
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .w(px(frozen_w))
+                                .h(px(head_h))
+                                .overflow_hidden()
+                                .bg(paper)
+                                .border_r_1()
+                                .border_color(border)
+                                .test_support()
+                                .child(frozen_head.unwrap()),
+                        );
+                        s.child(
+                            div()
+                                .id("grid-frozen-body")
+                                .absolute()
+                                .top(px(head_h))
+                                .left_0()
+                                .w(px(frozen_w))
+                                .bottom(if has_h_scroll { px(T_HBAR_H) } else { px(0.) })
+                                .overflow_hidden()
+                                .bg(bg)
+                                .border_r_1()
+                                .border_color(border)
+                                .test_support()
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top(px(-off_y))
+                                        .left_0()
+                                        .w(px(frozen_w))
+                                        .child(frozen_body.unwrap()),
+                                ),
+                        )
+                    })
                     // 拖动重排的插入位竖条：盖在整张网格最上层，从固定表头顶贯穿到
                     // 表格底部（含表头 + 表体）；横向随 offset.x 平移与列对齐。纯装饰
                     // 没有命中框，不挡列头 / 表体的鼠标事件。
@@ -40987,6 +42706,7 @@ impl DaroApp {
         let dirty = design_dirty(ds);
         let invalid = design_validation(&ds.cols, &ds.indexes, &ds.fks, &ds.uniques, &ds.checks)
             .or_else(|| design_options_validation(&ds.options))
+            .or_else(|| design_table_kind_gate(&ds.options, conn.kind))
             .or_else(|| design_excludes_gate(&ds.excludes, conn.kind))
             .or_else(|| design_excludes_validation(&ds.excludes))
             .or_else(|| design_rules_gate(&ds.rules, conn.kind))
@@ -42844,6 +44564,7 @@ impl DaroApp {
             columns: Vec::new(),
             message: None,
             elapsed_ms: 0,
+            fetch_ms: 0,
             cell: (0, 0),
             sel: None,
             explain,
@@ -42860,6 +44581,7 @@ impl DaroApp {
                     let msg = (!out.message.is_empty()).then_some(out.message);
                     match out.select {
                         Some(page) => {
+                            outcome.fetch_ms = page.fetch_ms;
                             outcome.result = Some(page.rows);
                             outcome.columns = page.columns;
                             outcome.message = msg;
@@ -45119,8 +46841,8 @@ impl DaroApp {
                 ),
             );
 
-        // 四列一览：查询 / 消息 / 查询时间 / 获取时间。驱动没有把「执行」
-        // 与「取数」分开计时，获取时间如实留横杠，不拿总耗时冒充。
+        // 四列一览：查询 / 消息 / 查询时间 / 获取时间。已分时的驱动（SQLite）取数
+        // 单独计时填 fetch_ms；未分时的驱动 fetch_ms=0，获取时间如实留横杠，不拿总耗时冒充。
         let cell = |w: Option<f32>, text: Hsla, value: String| -> AnyElement {
             let d = div()
                 .h_full()
@@ -45290,8 +47012,8 @@ impl DaroApp {
                                 )
                             }),
                     )
-                    .child(cell(Some(84.), color, query_secs_text(o.elapsed_ms)))
-                    .child(cell(Some(84.), color, "—".to_string()))
+                .child(cell(Some(84.), color, query_secs_text(o.elapsed_ms)))
+                .child(cell(Some(84.), color, fetch_secs_text(o.fetch_ms)))
                     .into_any_element()
             })
             .collect();
@@ -45650,7 +47372,11 @@ impl DaroApp {
                                 query_secs_text(out.elapsed_ms),
                                 "qinfo/query",
                             ))
-                            .child(field("获取时间:", "—".to_string(), "qinfo/fetch")),
+                            .child(field(
+                                "获取时间:",
+                                fetch_secs_text(out.fetch_ms),
+                                "qinfo/fetch",
+                            )),
                     )
                     .child(
                         v_flex()
@@ -46497,7 +48223,7 @@ impl DaroApp {
                         if cat == 4 {
                             this.open_query_tab(Some(c), window, cx);
                         } else {
-                            this.open_new_designer(Act::Obj(c, d, sch, cat, 0), window, cx);
+                            this.open_new_designer(Act::Obj(c, d, sch, cat, 0), 0, window, cx);
                         }
                     }))
                 })
@@ -49170,12 +50896,12 @@ fn tree_blank_menu(
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     let target = me.clone();
-    let mut menu = menu.item(PopupMenuItem::new("新建连接...").on_click(move |_, _, cx| {
+    let mut menu = menu.item(pmi("新建连接...").on_click(move |_, _, cx| {
         open_new_connection(target.clone(), dark, cx);
     }));
     menu = menu.separator();
     let target = me.clone();
-    menu = menu.item(PopupMenuItem::new("新建组").on_click(move |_, window, cx| {
+    menu = menu.item(pmi("新建组").on_click(move |_, window, cx| {
         target.update(cx, |app, cx| {
             let g = app.add_group("新建组");
             app.sel = Act::Group(g);
@@ -49284,7 +51010,7 @@ fn file_bar_menu(
     menu = menu.label("新建项目...");
 
     let me_new = me.clone();
-    menu = menu.item(PopupMenuItem::new("新建连接...").on_click(move |_, _, cx| {
+    menu = menu.item(pmi("新建连接...").on_click(move |_, _, cx| {
         open_new_connection(me_new.clone(), dark, cx);
     }));
 
@@ -49293,7 +51019,7 @@ fn file_bar_menu(
     menu = menu.submenu("新建", window, cx, move |sub, _, _| {
         let mut sub = sub;
         let me_q = me_design.clone();
-        sub = sub.item(PopupMenuItem::new("查询").on_click(move |_, window, cx| {
+        sub = sub.item(pmi("查询").on_click(move |_, window, cx| {
             me_q.update(cx, |a, cx| a.open_query_tab(None, window, cx));
         }));
         for (label, k) in [("表", 0usize), ("视图", 1), ("函数", 3)] {
@@ -49303,7 +51029,7 @@ fn file_bar_menu(
                     .disabled(!has_conn)
                     .on_click(move |_, window, cx| {
                         me_new.update(cx, |a, cx| {
-                            a.open_new_designer(Act::Obj(c, d, s, k, 0), window, cx)
+                            a.open_new_designer(Act::Obj(c, d, s, k, 0), 0, window, cx)
                         });
                     }),
             );
@@ -49322,13 +51048,13 @@ fn file_bar_menu(
         let (me_imp, me_open, me_run) = (me_imp.clone(), me_open.clone(), me_run.clone());
         let mut sub = sub
             .label("项目...")
-            .item(PopupMenuItem::new("连接...").on_click(move |_, _, cx| {
+            .item(pmi("连接...").on_click(move |_, _, cx| {
                 ncx_import_dialog::open_ncx_import(me_imp.clone(), dark, cx);
             }))
-            .item(PopupMenuItem::new("SQL 文件...").on_click(move |_, window, cx| {
+            .item(pmi("SQL 文件...").on_click(move |_, window, cx| {
                 me_open.update(cx, |a, cx| a.open_sql_file_in_editor(window, cx));
             }))
-            .item(PopupMenuItem::new("运行 SQL 文件...").on_click(move |_, _, cx| {
+            .item(pmi("运行 SQL 文件...").on_click(move |_, _, cx| {
                 me_run.update(cx, |a, cx| a.query_run_file_active(cx));
             }));
         // 默认程序只能由用户在系统对话框里选定，这里只把 daro 登记成候选并
@@ -49336,7 +51062,7 @@ fn file_bar_menu(
         #[cfg(target_os = "windows")]
         {
             sub = sub.item(
-                PopupMenuItem::new("设置 .sql 默认打开方式...").on_click(move |_, _, cx| {
+                pmi("设置 .sql 默认打开方式...").on_click(move |_, _, cx| {
                     if let Err(e) = sql_assoc::ask_default_app() {
                         prompt_dialog::open_notice(dark, "设置默认打开方式", e, cx);
                     }
@@ -49380,7 +51106,7 @@ fn file_bar_menu(
     // 「刚打开」截图整组消失——没有页签就没有落点，留着就是假入口。
     if !bare {
         menu = menu.separator();
-        menu = menu.item(PopupMenuItem::new("保存").action(Box::new(Save)));
+        menu = menu.item(pmi("保存").action(Box::new(Save)));
         let qid = me.read(cx).active_query_id();
         menu = menu.item(wired_item(&me, "另存为...", qid.is_some(), move |app, cx| {
             if let Some(qid) = qid {
@@ -49401,11 +51127,11 @@ fn file_bar_menu(
     // 导入 / 导出连接：两种上下文都有，「刚打开」截图里就是这两行。
     menu = menu.separator();
     let me_imp_top = me.clone();
-    menu = menu.item(PopupMenuItem::new("导入连接...").on_click(move |_, _, cx| {
+    menu = menu.item(pmi("导入连接...").on_click(move |_, _, cx| {
         ncx_import_dialog::open_ncx_import(me_imp_top.clone(), dark, cx);
     }));
     let me_exp = me.clone();
-    menu = menu.item(PopupMenuItem::new("导出连接...").on_click(move |_, _, cx| {
+    menu = menu.item(pmi("导出连接...").on_click(move |_, _, cx| {
         ncx_export_dialog::open_ncx_export(me_exp.clone(), dark, cx);
     }));
 
@@ -49414,17 +51140,17 @@ fn file_bar_menu(
 
     menu = menu.separator();
     menu = menu.item(
-        PopupMenuItem::new("关闭窗口").on_click(|_, window, _| window.remove_window()),
+        pmi("关闭窗口").on_click(|_, window, _| window.remove_window()),
     );
     // 没有页签可关＝置灰（参考界面刚打开的截图这行就是灰的）。
     menu = menu.item(
-        PopupMenuItem::new("关闭选项卡")
+        pmi("关闭选项卡")
             .action(Box::new(CloseTab))
             .disabled(bare),
     );
 
     menu = menu.separator();
-    menu = menu.item(PopupMenuItem::new("退出 daro-rs").on_click(|_, _, cx| cx.quit()));
+    menu = menu.item(pmi("退出 daro-rs").on_click(|_, _, cx| cx.quit()));
     menu
 }
 
@@ -49538,12 +51264,12 @@ fn edit_bar_menu(
             // 数据页没有文本编辑器：撤消 / 重做落到网格撤销栈上（Ctrl+Z / Ctrl+Y）
             let (can_undo, can_redo) = me.read(cx).grid_undo_state();
             menu.item(
-                PopupMenuItem::new("撤消")
+                pmi("撤消")
                     .action(Box::new(GridUndo))
                     .disabled(!can_undo),
             )
             .item(
-                PopupMenuItem::new("重做")
+                pmi("重做")
                     .action(Box::new(GridRedo))
                     .disabled(!can_redo),
             )
@@ -49557,7 +51283,7 @@ fn edit_bar_menu(
     } else {
         menu = menu
             .item(todo_item("剪切"))
-            .item(PopupMenuItem::new("复制").action(Box::new(GridCopy)));
+            .item(pmi("复制").action(Box::new(GridCopy)));
     }
     // 含引号复制 ▸：档位没有截图，按 SQL 三种常见引号推断。
     let quoted = editor.clone();
@@ -49571,7 +51297,7 @@ fn edit_bar_menu(
     if let Some(input) = editor.as_ref() {
         menu = menu.item(input_action_item(input.clone(), "粘贴", ed::Paste, !has_clip));
     } else {
-        menu = menu.item(PopupMenuItem::new("粘贴").action(Box::new(GridPaste)));
+        menu = menu.item(pmi("粘贴").action(Box::new(GridPaste)));
     }
     menu = menu.label("从剪贴板堆栈粘贴");
     menu = menu.submenu("线条", window, cx, |sub, _, _| {
@@ -49580,29 +51306,29 @@ fn edit_bar_menu(
 
     menu = menu.separator();
     menu = menu.item(
-        PopupMenuItem::new("选择当前语句")
+        pmi("选择当前语句")
             .action(Box::new(EditSelectStmt))
             .disabled(editor.is_none()),
     );
     menu = menu.item(match &editor {
         Some(input) => input_action_item(input.clone(), "全选", ed::SelectAll, false),
-        None => PopupMenuItem::new("全选").action(Box::new(GridSelectAll)),
+        None => pmi("全选").action(Box::new(GridSelectAll)),
     });
 
     menu = menu.separator();
     menu = menu.item(
-        PopupMenuItem::new("查找")
+        pmi("查找")
             .icon(ZedIcon::MagnifyingGlass)
             .action(Box::new(QueryFind))
             .disabled(editor.is_none()),
     );
     menu = menu.item(
-        PopupMenuItem::new("查找下一个")
+        pmi("查找下一个")
             .action(Box::new(EditFindNext))
             .disabled(editor.is_none()),
     );
     menu = menu.item(
-        PopupMenuItem::new("替换")
+        pmi("替换")
             .action(Box::new(QueryReplace))
             .disabled(editor.is_none()),
     );
@@ -49695,7 +51421,7 @@ fn nav_pane_submenu(
     move |sub, _, _| {
         let me_tree = me.clone();
         sub.item(
-            PopupMenuItem::new("显示导航窗格")
+            pmi("显示导航窗格")
                 .checked(show_tree)
                 .on_click(move |_, _, cx| {
                     me_tree.update(cx, |this, cx| {
@@ -49725,7 +51451,7 @@ fn info_pane_submenu(
         };
         let me_show = me.clone();
         sub.item(
-            PopupMenuItem::new("显示信息窗格")
+            pmi("显示信息窗格")
                 .checked(show_info)
                 .on_click(move |_, _, cx| {
                     me_show.update(cx, |this, cx| {
@@ -49738,7 +51464,7 @@ fn info_pane_submenu(
         .separator()
         .item({
             let me_page = me.clone();
-            PopupMenuItem::new("常规")
+            pmi("常规")
                 .checked(info_page == 0)
                 .on_click(move |_, _, cx| {
                     me_page.update(cx, |this, cx| this.set_info_page(0, cx));
@@ -49746,7 +51472,7 @@ fn info_pane_submenu(
         })
         .item({
             let me_page = me.clone();
-            PopupMenuItem::new("代码段")
+            pmi("代码段")
                 .checked(info_page == 1)
                 .disabled(!ddl_cap)
                 .on_click(move |_, _, cx| {
@@ -49794,7 +51520,7 @@ fn view_bar_menu(
         // 截图这里只有「列表」一档带圆点，大型图标没进这栏，所以点它只往列表切。
         let me_list = me.clone();
         menu = menu.item(
-            PopupMenuItem::new("列表")
+            pmi("列表")
                 .checked(list_view)
                 .on_click(move |_, _, cx| {
                     me_list.update(cx, |this, cx| {
@@ -49821,7 +51547,7 @@ fn view_bar_menu(
     }
 
     // 截图这栏没有「刷新」，但 F5 是真功能、状态栏之外只剩这一个菜单入口，留着。
-    menu = menu.item(PopupMenuItem::new("刷新").action(Box::new(RefreshView)));
+    menu = menu.item(pmi("刷新").action(Box::new(RefreshView)));
     menu = menu.separator();
     menu = menu.submenu("导航窗格", window, cx, nav);
     menu = menu.submenu("信息窗格", window, cx, info);
@@ -49842,7 +51568,7 @@ fn view_bar_menu(
             .map_or((Vec::new(), usize::MAX), |x| x);
         let run_pane = me_result.read(cx).run_pane;
         if tabs.is_empty() {
-            sub = sub.item(PopupMenuItem::new("（本轮没有查询结果集）").disabled(true));
+            sub = sub.item(pmi("（本轮没有查询结果集）").disabled(true));
         } else {
             for (i, label, _) in tabs {
                 let active = pane == i;
@@ -49858,9 +51584,9 @@ fn view_bar_menu(
         }
         sub = sub
             .separator()
-            .item(PopupMenuItem::new("在编辑器下方显示结果").checked(true))
-            .item(PopupMenuItem::new("在编辑器旁边显示结果").disabled(true))
-            .item(PopupMenuItem::new("在新页面显示结果").disabled(true))
+            .item(pmi("在编辑器下方显示结果").checked(true))
+            .item(pmi("在编辑器旁边显示结果").disabled(true))
+            .item(pmi("在新页面显示结果").disabled(true))
             .separator();
         for (pane_no, label) in RUN_PANE_LABELS.iter().enumerate() {
             let me_run = me_result.clone();
@@ -49878,7 +51604,7 @@ fn view_bar_menu(
     menu = menu.separator();
     // 网格视图就是这里唯一的数据视图，勾选是真的（和数据页右下角那枚同口径）；
     // 表单视图在企业版，点开弹「敬请期待」。
-    menu = menu.item(PopupMenuItem::new("网格视图").checked(true));
+    menu = menu.item(pmi("网格视图").checked(true));
     menu = menu.item(ent_item(&me, "表单视图"));
 
     menu = menu.separator();
@@ -49908,21 +51634,76 @@ fn view_bar_menu(
             me_theme.clone(),
             me_picker.clone(),
         );
+        let (cur_z, cur_rh, cur_frozen) = me.read(cx).grid_display_state();
+        let (me_frz, me_unfrz) = (me.clone(), me.clone());
+        let (me_w, me_h, me_z) = (me.clone(), me.clone(), me.clone());
         let sub = sub
             .label("在网格中显示备注")
             .label("在网格中显示图像")
             .separator()
-            .label("冻结列")
-            .label("解除所有冻结列")
-            .separator()
-            .label("设置列宽")
-            .label("设置行高");
-        let sub = sub.submenu("缩放", window, cx, |sub, _, _| {
-            sub.label("（子菜单内容待截图核对）")
+            .item(
+                pmi("冻结列")
+                    .disabled(cur_frozen != 0)
+                    .on_click(move |_, _, cx| {
+                        me_frz.update(cx, |this, cx| this.grid_freeze_here(cx));
+                    }),
+            )
+            .item(
+                pmi("解除所有冻结列")
+                    .disabled(cur_frozen == 0)
+                    .on_click(move |_, _, cx| {
+                        me_unfrz.update(cx, |this, cx| this.grid_unfreeze(cx));
+                    }),
+            )
+            .separator();
+        // 设置列宽：写当前激活列的宽度覆盖（拖宽列同一条路径），或清除回自适应。
+        let sub = sub.submenu("设置列宽", window, cx, move |sub, _, _| {
+            let m = me_w.clone();
+            let sub = sub.item(pmi("自动").on_click(move |_, _, cx| {
+                m.update(cx, |this, cx| this.grid_reset_col_width(cx));
+            }));
+            let sub = sub.separator();
+            [(64., "窄"), (96., "较窄"), (160., "标准"), (240., "较宽"), (360., "宽")]
+                .into_iter()
+                .fold(sub, |s, (w, name)| {
+                    let m = me_w.clone();
+                    s.item(pmi(name).on_click(move |_, _, cx| {
+                        m.update(cx, |this, cx| this.grid_set_col_width(w, cx));
+                    }))
+                })
+        });
+        // 设置行高：改基准行高（再乘缩放得有效行高）。
+        let sub = sub.submenu("设置行高", window, cx, move |sub, _, _| {
+            [(18., "紧凑"), (T_ROW_H, "标准"), (28., "宽松"), (36., "特大")]
+                .into_iter()
+                .fold(sub, |s, (h, name)| {
+                    let m = me_h.clone();
+                    s.item(
+                        pmi(name)
+                            .checked((cur_rh - h).abs() < 0.01)
+                            .on_click(move |_, _, cx| {
+                                m.update(cx, |this, cx| this.grid_row_h_to(h, cx));
+                            }),
+                    )
+                })
+        });
+        let sub = sub.submenu("缩放", window, cx, move |sub, _, _| {
+            [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+                .into_iter()
+                .fold(sub, |s, z| {
+                    let m = me_z.clone();
+                    s.item(
+                        pmi(format!("{}%", (z * 100.0) as i32))
+                            .checked((cur_z - z).abs() < 0.001)
+                            .on_click(move |_, _, cx| {
+                                m.update(cx, |this, cx| this.grid_zoom_to(z, cx));
+                            }),
+                    )
+                })
         });
         sub.separator()
             .item(
-                PopupMenuItem::new("大型图标")
+                pmi("大型图标")
                     .checked(!list_view)
                     .on_click(move |_, _, cx| {
                         me_grid.update(cx, |this, cx| {
@@ -49933,7 +51714,7 @@ fn view_bar_menu(
                     }),
             )
             .item(
-                PopupMenuItem::new("列表")
+                pmi("列表")
                     .checked(list_view)
                     .on_click(move |_, _, cx| {
                         me_list.update(cx, |this, cx| {
@@ -49944,10 +51725,10 @@ fn view_bar_menu(
                     }),
             )
             .item(ent_item(&me, "详细信息"))
-            .item(PopupMenuItem::new("切换主题").on_click(move |_, _, cx| {
+            .item(pmi("切换主题").on_click(move |_, _, cx| {
                 me_theme.update(cx, |this, cx| this.toggle_theme(cx));
             }))
-            .item(PopupMenuItem::new("选择主题...").on_click(move |_, window, cx| {
+            .item(pmi("选择主题...").on_click(move |_, window, cx| {
                 let dark = me_picker.read(cx).dark;
                 theme_dialog::open_theme_dialog(me_picker.clone(), dark, window, cx);
             }))
@@ -50000,7 +51781,7 @@ fn format_bar_menu(
     menu = menu.separator();
     let me_pretty = me.clone();
     menu = menu.item(
-        PopupMenuItem::new("美化 SQL")
+        pmi("美化 SQL")
             .disabled(qid.is_none())
             .on_click(move |_, window, cx| {
                 let Some(qid) = qid else { return };
@@ -50143,19 +51924,25 @@ fn tools_bar_menu(
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     let me_struct = me.clone();
-    menu.label("数据传输...")
+    let me_transfer = me.clone();
+    menu.item(
+        pmi("数据传输...").on_click(move |_, _, cx| {
+            let dark = me_transfer.read(cx).dark;
+            let _ = data_transfer_dialog::open_data_transfer(me_transfer.clone(), dark, cx);
+        }),
+    )
         .label("数据生成...")
         .label("数据脱敏...")
         .label("数据字典...")
         .label("数据同步...")
         .item(
-            PopupMenuItem::new("结构同步...").on_click(move |_, _, cx| {
+            pmi("结构同步...").on_click(move |_, _, cx| {
                 let dark = me_struct.read(cx).dark;
                 let _ = structure_compare::open_structure_compare(me_struct.clone(), dark, cx);
             }),
         )
         .item(
-            PopupMenuItem::new("命令列界面...").on_click({
+            pmi("命令列界面...").on_click({
                 let target = me.clone();
                 move |_, _, cx| {
                     target.update(cx, |a, cx| a.open_cli(None, cx));
@@ -50169,7 +51956,17 @@ fn tools_bar_menu(
         .separator()
         .label("历史日志...")
         .separator()
-        .item(PopupMenuItem::new("选项...").action(Box::new(OpenOptions)))
+        .item(pmi("选项...").action(Box::new(OpenOptions)))
+        .separator()
+        .item(
+            // 语言切换放在最末，避免动到上面按截图固定的行下标（结构同步/命令列/服务器监控）。
+            pmi("语言 / Language").on_click({
+                let target = me.clone();
+                move |_, _, cx| {
+                    target.update(cx, |a, cx| a.toggle_language(cx));
+                }
+            }),
+        )
 }
 
 /// 标题栏右上角「应用菜单」。
@@ -50183,13 +51980,13 @@ fn app_menu(
 ) -> PopupMenu {
     let me_theme = me.clone();
     let me_icons = me.clone();
-    menu.item(PopupMenuItem::new("设置...").action(Box::new(OpenOptions)))
+    menu.item(pmi("设置...").action(Box::new(OpenOptions)))
         // 右上角直接开主题清单，和「查看 ▸ 显示 ▸ 选择主题...」同一个窗
-        .item(PopupMenuItem::new("主题...").on_click(move |_, window, cx| {
+        .item(pmi("主题...").on_click(move |_, window, cx| {
             let dark = me_theme.read(cx).dark;
             theme_dialog::open_theme_dialog(me_theme.clone(), dark, window, cx);
         }))
-        .item(PopupMenuItem::new("扩展...").action(Box::new(OpenExtensions)))
+        .item(pmi("扩展...").action(Box::new(OpenExtensions)))
         .submenu("图标主题", window, cx, move |sub, _, cx| {
             icon_theme_submenu(sub, &me_icons, cx)
         })
@@ -50228,7 +52025,7 @@ fn panel_layout_submenu(
     let me_tree = me.clone();
     let me_info = me.clone();
     sub.item(
-        PopupMenuItem::new("显示导航窗格")
+        pmi("显示导航窗格")
             .checked(show_tree)
             .on_click(move |_, _, cx| {
                 me_tree.update(cx, |this, cx| {
@@ -50239,7 +52036,7 @@ fn panel_layout_submenu(
             }),
     )
     .item(
-        PopupMenuItem::new("显示信息窗格")
+        pmi("显示信息窗格")
             .checked(show_info)
             .on_click(move |_, _, cx| {
                 me_info.update(cx, |this, cx| {
@@ -50251,7 +52048,7 @@ fn panel_layout_submenu(
     )
     .separator()
     .item(
-        PopupMenuItem::new("重置面板宽度").on_click(move |_, _, cx| {
+        pmi("重置面板宽度").on_click(move |_, _, cx| {
             me.update(cx, |this, cx| {
                 this.left_w = LEFT_W;
                 this.right_w = RIGHT_W;
@@ -50266,15 +52063,15 @@ fn panel_layout_submenu(
 /// 「关闭选项卡」按截图归文件菜单，这里不重复挂。
 fn window_bar_menu(menu: PopupMenu, window: &mut Window) -> PopupMenu {
     menu.item(
-        PopupMenuItem::new("最小化").on_click(|_, window, _| window.minimize_window()),
+        pmi("最小化").on_click(|_, window, _| window.minimize_window()),
     )
     .item(
-        PopupMenuItem::new("全屏")
+        pmi("全屏")
             .checked(window.is_fullscreen())
             .on_click(|_, window, _| window.toggle_fullscreen()),
     )
     .separator()
-    .item(PopupMenuItem::new("关闭所有选项卡").action(Box::new(CloseAllTabs)))
+    .item(pmi("关闭所有选项卡").action(Box::new(CloseAllTabs)))
 }
 
 /// 顶栏「帮助」菜单，只保留三条真实落点的项：
@@ -50291,18 +52088,18 @@ fn help_bar_menu(
     let me_update = me.clone();
     menu
         .item(
-            PopupMenuItem::new("提供 daro 反馈意见...").on_click(|_, _, _cx| {
+            pmi("提供 daro 反馈意见...").on_click(|_, _, _cx| {
                 crate::about_dialog::open_issue_tracker();
             }),
         )
         .separator()
         .item(
-            PopupMenuItem::new("检查更新...").on_click(move |_, _, cx| {
+            pmi("检查更新...").on_click(move |_, _, cx| {
                 update_dialog::open_center(me_update.clone(), dark, cx);
             }),
         )
         .separator()
-        .item(PopupMenuItem::new("关于...").on_click(move |_, _, cx| {
+        .item(pmi("关于...").on_click(move |_, _, cx| {
             about_dialog::open_daro_about(dark, cx);
         }))
 }
@@ -50358,10 +52155,10 @@ fn table_bar_menu(
     menu = menu.submenu("筛选", window, cx, move |sub, _, _| {
         let me_add = me_filter.clone();
         let me_clear = me_filter.clone();
-        sub.item(PopupMenuItem::new("添加筛选条件").on_click(move |_, _, cx| {
+        sub.item(pmi("添加筛选条件").on_click(move |_, _, cx| {
             me_add.update(cx, |app, cx| app.grid_menu_open_filter(true, cx));
         }))
-        .item(PopupMenuItem::new("清除筛选").on_click(move |_, _, cx| {
+        .item(pmi("清除筛选").on_click(move |_, _, cx| {
             me_clear.update(cx, |app, cx| app.filter_clear(cx));
         }))
     });
@@ -50380,13 +52177,13 @@ fn table_bar_menu(
         let me_asc = me_sort.clone();
         let me_desc = me_sort.clone();
         let me_none = me_sort.clone();
-        sub.item(PopupMenuItem::new("升序").on_click(move |_, _, cx| {
+        sub.item(pmi("升序").on_click(move |_, _, cx| {
             me_asc.update(cx, |app, cx| app.grid_menu_sort(cix, Some(true), cx));
         }))
-        .item(PopupMenuItem::new("降序").on_click(move |_, _, cx| {
+        .item(pmi("降序").on_click(move |_, _, cx| {
             me_desc.update(cx, |app, cx| app.grid_menu_sort(cix, Some(false), cx));
         }))
-        .item(PopupMenuItem::new("清除排序").on_click(move |_, _, cx| {
+        .item(pmi("清除排序").on_click(move |_, _, cx| {
             me_none.update(cx, |app, cx| app.grid_menu_sort(cix, None, cx));
         }))
     });
@@ -50506,7 +52303,7 @@ fn grid_context_menu(
 
         let open_editor = {
             let me = me.clone();
-            PopupMenuItem::new("在单元格编辑器中编辑").on_click(move |_, window, cx| {
+            pmi("在单元格编辑器中编辑").on_click(move |_, window, cx| {
                 let me = me.clone();
                 window.defer(cx, move |window, cx| {
                     me.update(cx, |app, cx| {
@@ -50522,7 +52319,7 @@ fn grid_context_menu(
         };
         let copy_name = {
             let col_name = snap.col_name.clone();
-            PopupMenuItem::new("复制字段名称").on_click(move |_, _, cx| {
+            pmi("复制字段名称").on_click(move |_, _, cx| {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(col_name.clone()));
             })
         };
@@ -50761,7 +52558,7 @@ fn designer_context_menu(
         let me_duplicate = me.clone();
         
         menu.item(
-            PopupMenuItem::new("插入行").on_click(move |_, window, cx| {
+            pmi("插入行").on_click(move |_, window, cx| {
                 let me = me_insert.clone();
                 window.defer(cx, move |window, cx| {
                     me.update(cx, |this, cx| {
@@ -50783,7 +52580,7 @@ fn designer_context_menu(
             }),
         )
         .item(
-            PopupMenuItem::new("删除行").on_click(move |_, window, cx| {
+            pmi("删除行").on_click(move |_, window, cx| {
                 let me = me_delete.clone();
                 window.defer(cx, move |window, cx| {
                     me.update(cx, |this, cx| {
@@ -50806,7 +52603,7 @@ fn designer_context_menu(
             }),
         )
         .item(
-            PopupMenuItem::new("重复行").on_click(move |_, window, cx| {
+            pmi("重复行").on_click(move |_, window, cx| {
                 let me = me_duplicate.clone();
                 window.defer(cx, move |window, cx| {
                     me.update(cx, |this, cx| {
@@ -50830,8 +52627,8 @@ fn designer_context_menu(
             }),
         )
         .separator()
-        .item(PopupMenuItem::new("复制行").action(Box::new(GridCopy)))
-        .item(PopupMenuItem::new("粘贴行").action(Box::new(GridPaste)))
+        .item(pmi("复制行").action(Box::new(GridCopy)))
+        .item(pmi("粘贴行").action(Box::new(GridPaste)))
     }
 }
 
@@ -51045,7 +52842,7 @@ enum RefreshTarget {
 /// 「刷新」：重查右键所在节点那一支。旧缓存不清空，展开的树在回执前不塌，
 /// 滚动位置也就不会丢；真驱动下库内容可能被外部改动，不重查就看不见。
 fn refresh_item(me: Entity<DaroApp>, target: RefreshTarget) -> PopupMenuItem {
-    PopupMenuItem::new("刷新").on_click(move |_, _, cx| {
+    pmi("刷新").on_click(move |_, _, cx| {
         me.update(cx, move |app, cx| app.refresh_node(target, cx));
     })
 }
@@ -51188,7 +52985,7 @@ fn db_menu(
     let target = me.clone();
     if is_redis {
         // Redis 的「库」是命名空间，没有子节点；主入口是键浏览页
-        menu = menu.item(PopupMenuItem::new("浏览键").on_click(move |_, window, cx| {
+        menu = menu.item(pmi("浏览键").on_click(move |_, window, cx| {
             target.update(cx, |app, cx| {
                 app.open_kv_tab(c, d, window, cx);
                 app.sel = Act::Db(c, d);
@@ -51312,8 +53109,8 @@ fn db_menu(
         }))
     });
     menu = if is_pg {
-        // PG 维护：分析数据库 / 重建数据库索引走原生命令（真点，后台执行 + 回执）；
-        // 允许 / 不允许 / 真空数据库▸ 六个变体仍是真实写库动作，驱动层落地前置灰。
+        // PG 维护：分析数据库 / 重建数据库索引 / 真空数据库▸（六个 VACUUM 变体）都
+        // 走 PG 原生命令，真点后台执行 + 回执；允许 / 不允许仍留灰（驱动层未落地）。
         let me_m = me.clone();
         menu.submenu("维护", window, cx, move |sub, window, cx| {
             sub.item(todo_item("允许"))
@@ -51550,15 +53347,30 @@ fn cat_menu(
             if can_ddl {
                 let me_new = me.clone();
                 menu = menu.submenu(format!("新建{kind}"), window, cx, move |sub, _, _| {
-                    // 子项实测（对象级同款）：常规 / 外部 / 分区；只有常规接了设计器
+                    // 子项实测（对象级同款）：常规 / 外部 / 分区，三类都接设计器，
+                    // 表类型进选项子页与建表 DDL（外部仅 PG、分区 PG / MySQL）。
                     let me2 = me_new.clone();
                     sub.item(mi("常规").on_click(move |_, window, cx| {
                         me2.update(cx, |app, cx| {
-                            app.open_new_designer(Act::Obj(c, d, s, 0, 0), window, cx)
+                            app.open_new_designer(Act::Obj(c, d, s, 0, 0), 0, window, cx)
                         });
                     }))
-                    .item(todo_item("外部"))
-                    .item(todo_item("分区"))
+                    .item({
+                        let me3 = me_new.clone();
+                        mi("外部").on_click(move |_, window, cx| {
+                            me3.update(cx, |app, cx| {
+                                app.open_new_designer(Act::Obj(c, d, s, 0, 0), 1, window, cx)
+                            });
+                        })
+                    })
+                    .item({
+                        let me4 = me_new.clone();
+                        mi("分区").on_click(move |_, window, cx| {
+                            me4.update(cx, |app, cx| {
+                                app.open_new_designer(Act::Obj(c, d, s, 0, 0), 2, window, cx)
+                            });
+                        })
+                    })
                 });
             } else {
                 menu = menu.item(todo_item(format!("新建{kind}")));
@@ -51598,7 +53410,7 @@ fn cat_menu(
                 let me_new = me.clone();
                 menu = menu.item(mi("新建视图").on_click(move |_, window, cx| {
                     me_new.update(cx, |app, cx| {
-                        app.open_new_designer(Act::Obj(c, d, s, 1, 0), window, cx)
+                        app.open_new_designer(Act::Obj(c, d, s, 1, 0), 0, window, cx)
                     });
                 }));
             } else {
@@ -51619,7 +53431,7 @@ fn cat_menu(
                 let me_new = me.clone();
                 menu = menu.item(mi("新建实体化视图").on_click(move |_, window, cx| {
                     me_new.update(cx, |app, cx| {
-                        app.open_new_designer(Act::Obj(c, d, s, 2, 0), window, cx)
+                        app.open_new_designer(Act::Obj(c, d, s, 2, 0), 0, window, cx)
                     });
                 }));
             } else {
@@ -51638,7 +53450,7 @@ fn cat_menu(
                 let me_new = me.clone();
                 menu = menu.item(mi("新建函数").on_click(move |_, window, cx| {
                     me_new.update(cx, |app, cx| {
-                        app.open_new_designer(Act::Obj(c, d, s, 3, 0), window, cx)
+                        app.open_new_designer(Act::Obj(c, d, s, 3, 0), 0, window, cx)
                     });
                 }));
             } else {
@@ -51780,15 +53592,29 @@ fn obj_menu(
         }));
         let me_new = me.clone();
         menu = menu.submenu("新建表", window, cx, move |sub, _, _| {
-            // 子项实测：常规 / 外部 / 分区；只有常规接了设计器
+            // 子项实测：常规 / 外部 / 分区，三类都接设计器（外部仅 PG、分区 PG / MySQL）
             let me2 = me_new.clone();
             sub.item(mi("常规").on_click(move |_, window, cx| {
                 me2.update(cx, |app, cx| {
-                    app.open_new_designer(Act::Obj(c, d, s, 0, 0), window, cx)
+                    app.open_new_designer(Act::Obj(c, d, s, 0, 0), 0, window, cx)
                 });
             }))
-            .item(todo_item("外部"))
-            .item(todo_item("分区"))
+            .item({
+                let me3 = me_new.clone();
+                mi("外部").on_click(move |_, window, cx| {
+                    me3.update(cx, |app, cx| {
+                        app.open_new_designer(Act::Obj(c, d, s, 0, 0), 1, window, cx)
+                    });
+                })
+            })
+            .item({
+                let me4 = me_new.clone();
+                mi("分区").on_click(move |_, window, cx| {
+                    me4.update(cx, |app, cx| {
+                        app.open_new_designer(Act::Obj(c, d, s, 0, 0), 2, window, cx)
+                    });
+                })
+            })
         });
         menu = menu.item(ent_item(&me, "通过 AI 新建表"));
         menu = menu
@@ -51881,7 +53707,7 @@ fn obj_menu(
         }));
         let me_new = me.clone();
         menu = menu.item(mi("新建视图").on_click(move |_, window, cx| {
-            me_new.update(cx, |app, cx| app.open_new_designer(act, window, cx));
+            me_new.update(cx, |app, cx| app.open_new_designer(act, 0, window, cx));
         }));
         menu = menu
             .item(table_ddl_item(&me, act, table_ops::TableOp::Drop, cx))
@@ -51907,7 +53733,7 @@ fn obj_menu(
         }));
         let me_new = me.clone();
         menu = menu.item(mi("新建实体化视图").on_click(move |_, window, cx| {
-            me_new.update(cx, |app, cx| app.open_new_designer(act, window, cx));
+            me_new.update(cx, |app, cx| app.open_new_designer(act, 0, window, cx));
         }));
         menu = menu
             .item(copy_object_menu_item(&me, act, "复制实体化视图", cx))
@@ -51926,7 +53752,7 @@ fn obj_menu(
         }));
         let me_new = me.clone();
         menu = menu.item(mi("新建函数").on_click(move |_, window, cx| {
-            me_new.update(cx, |app, cx| app.open_new_designer(act, window, cx));
+            me_new.update(cx, |app, cx| app.open_new_designer(act, 0, window, cx));
         }));
         menu = menu
             .item(copy_object_menu_item(&me, act, "复制函数", cx))
@@ -52061,23 +53887,23 @@ fn conn_menu_body(
         }));
         menu = menu.submenu("切换连接配置文件", window, cx, |sub, _, _| {
             // 实测：打勾的当前配置文件之后是分隔线 + 新建入口
-            sub.item(PopupMenuItem::new("主要配置文件").checked(true))
+            sub.item(pmi("主要配置文件").checked(true))
                 .separator()
-                .item(PopupMenuItem::new("新建连接配置文件...").disabled(true))
+                .item(pmi("新建连接配置文件...").disabled(true))
         });
 
         menu = menu.separator();
 
         let target = me.clone();
-        menu = menu.item(PopupMenuItem::new("编辑连接...").on_click(move |_, _, cx| {
+        menu = menu.item(pmi("编辑连接...").on_click(move |_, _, cx| {
             open_connection_dialog(target.clone(), dark, ConnDialogMode::Edit(ix), cx);
         }));
         let target = me.clone();
-        menu = menu.item(PopupMenuItem::new("新建连接...").on_click(move |_, _, cx| {
+        menu = menu.item(pmi("新建连接...").on_click(move |_, _, cx| {
             open_new_connection(target.clone(), dark, cx);
         }));
         let target = me.clone();
-        menu = menu.item(PopupMenuItem::new("删除连接").on_click(move |_, _, cx| {
+        menu = menu.item(pmi("删除连接").on_click(move |_, _, cx| {
             let target = target.clone();
             let value = name.clone();
             // 删除要弹窗二次确认（参考界面也是独立窗口），且按名字定位：
@@ -52092,7 +53918,7 @@ fn conn_menu_body(
             );
         }));
         let target = me.clone();
-        menu = menu.item(PopupMenuItem::new("复制连接...").on_click(move |_, _, cx| {
+        menu = menu.item(pmi("复制连接...").on_click(move |_, _, cx| {
             let target = target.clone();
             let src = name_copy.clone();
             let default_name = format!("{src} 副本");
@@ -52110,7 +53936,7 @@ fn conn_menu_body(
         menu = menu.separator();
 
         menu = menu
-            .item(PopupMenuItem::new("新建数据库...").on_click({
+            .item(pmi("新建数据库...").on_click({
                 let target = me.clone();
                 let ix2 = ix;
                 move |_, _, cx| {
@@ -52125,14 +53951,14 @@ fn conn_menu_body(
                     );
                 }
             }))
-            .item(PopupMenuItem::new("新建查询").on_click({
+            .item(pmi("新建查询").on_click({
                 let target = me.clone();
                 move |_, window, cx| {
                     target.update(cx, |a, cx| a.open_query_tab(Some(ix), window, cx));
                 }
             }))
             .item(
-                PopupMenuItem::new("命令列界面...").on_click({
+                pmi("命令列界面...").on_click({
                     let target = me.clone();
                     move |_, _, cx| {
                         target.update(cx, |a, cx| a.open_cli(Some(ix), cx));
@@ -52140,7 +53966,7 @@ fn conn_menu_body(
                 }),
             )
             // 连接层没有确定库：取首个库，对话框会显示「连接 / 库」目标让用户确认后再执行。
-            .item(PopupMenuItem::new("运行 SQL 文件...").on_click({
+            .item(pmi("运行 SQL 文件...").on_click({
                 let target = me.clone();
                 move |_, _, cx| {
                     target.update(cx, |a, cx| a.run_sql_file_here(ix, 0, 0, cx));
@@ -52180,9 +54006,9 @@ fn conn_menu_body(
             }
             let target = target.clone();
             let color_name = color_name.clone();
-            sub.item(PopupMenuItem::new("自定义...").disabled(true))
+            sub.item(pmi("自定义...").disabled(true))
                 .separator()
-                .item(PopupMenuItem::new("无").on_click(move |_, _, cx| {
+                .item(pmi("无").on_click(move |_, _, cx| {
                     let color_name = color_name.clone();
                     target.update(cx, |app, cx| {
                         app.set_conn_color(&color_name, None);
@@ -52201,7 +54027,7 @@ fn conn_menu_body(
 
             let target_new = target.clone();
             let conn_name_new = conn_name.clone();
-            sub = sub.item(PopupMenuItem::new("新建组...").on_click(move |_, _, cx| {
+            sub = sub.item(pmi("新建组...").on_click(move |_, _, cx| {
                 let target = target_new.clone();
                 let conn_name = conn_name_new.clone();
                 open_text_prompt(
@@ -52241,7 +54067,7 @@ fn conn_menu_body(
             let target = target.clone();
             let conn_name = conn_name.clone();
             sub.item(
-                PopupMenuItem::new("从组中排除")
+                pmi("从组中排除")
                     .disabled(current_group.is_empty())
                     .on_click(move |_, _, cx| {
                         let conn_name = conn_name.clone();
@@ -52253,7 +54079,7 @@ fn conn_menu_body(
             )
         });
 
-        menu.item(PopupMenuItem::new("共享...").disabled(true))
+        menu.item(pmi("共享...").disabled(true))
             // 参考界面里 共享 与 刷新 之间没有分隔线
             .item(refresh_item(me.clone(), RefreshTarget::Conn(ix)))
 }
@@ -52273,12 +54099,12 @@ fn group_menu(
     };
     let mut menu = menu;
     let target = me.clone();
-    menu = menu.item(PopupMenuItem::new("新建连接...").on_click(move |_, _, cx| {
+    menu = menu.item(pmi("新建连接...").on_click(move |_, _, cx| {
         open_new_connection(target.clone(), dark, cx);
     }));
     menu = menu.separator();
     let target = me.clone();
-    menu = menu.item(PopupMenuItem::new("新建组").on_click(move |_, window, cx| {
+    menu = menu.item(pmi("新建组").on_click(move |_, window, cx| {
         target.update(cx, |app, cx| {
             let g = app.add_group("新建组");
             app.sel = Act::Group(g);
@@ -52287,7 +54113,7 @@ fn group_menu(
         });
     }));
     let target = me.clone();
-    menu = menu.item(PopupMenuItem::new("删除组").on_click(move |_, _, cx| {
+    menu = menu.item(pmi("删除组").on_click(move |_, _, cx| {
         let target = target.clone();
         let value = group.clone();
         open_confirm(
@@ -52300,7 +54126,7 @@ fn group_menu(
         );
     }));
     let target = me.clone();
-    menu = menu.item(PopupMenuItem::new("重命名").on_click(move |_, window, cx| {
+    menu = menu.item(pmi("重命名").on_click(move |_, window, cx| {
         target.update(cx, |app, cx| {
             app.sel = Act::Group(gix);
             app.start_rename(window, cx);
@@ -54593,6 +56419,242 @@ mod designer_tests {
         assert!(!pg.contains("FULLTEXT"), "{pg}");
     }
 
+    #[test]
+    fn designer_create_foreign_and_partition_tables() {
+        let cols = vec![
+            DesignCol { name: "id".into(), ty: "int".into(), pk: true, ..Default::default() },
+            DesignCol { name: "city".into(), ty: "varchar".into(), ..Default::default() },
+        ];
+        // PG 外部表：CREATE FOREIGN TABLE + SERVER + OPTIONS，无主键 / 索引 / 表空间，
+        // 表注释走 COMMENT ON FOREIGN TABLE。
+        let foreign = DesignOptions {
+            table_kind: 1,
+            foreign_server: "srv_pg".into(),
+            foreign_options: "tablename 'remote_t'".into(),
+            comment: "远端表".into(),
+            ..Default::default()
+        };
+        let sql = design_create_sql_at(
+            mock::DbKind::PostgreSql, "public", "ext_t", "", &cols,
+            &[], &[], &[], &[], &foreign, &[], &[],
+        );
+        assert!(sql.starts_with("CREATE FOREIGN TABLE \"public\".\"ext_t\" ("), "{sql}");
+        assert!(sql.contains(") SERVER \"srv_pg\"\n  OPTIONS (tablename 'remote_t');"), "{sql}");
+        assert!(sql.contains("COMMENT ON FOREIGN TABLE \"public\".\"ext_t\" IS '远端表';"), "{sql}");
+        assert!(!sql.contains("PRIMARY KEY"), "外部表不带主键：{sql}");
+        assert!(!sql.contains("COMMENT ON TABLE "), "外部表注释别走普通表：{sql}");
+
+        // PG 分区表：PARTITION BY 紧跟列清单、排在 WITH(fillfactor)/TABLESPACE 之前。
+        let pg_part = DesignOptions {
+            table_kind: 2,
+            partition_strategy: "range".into(),
+            partition_key: "id".into(),
+            fillfactor: "80".into(),
+            ..Default::default()
+        };
+        let pg_sql = design_create_sql_at(
+            mock::DbKind::PostgreSql, "public", "logs", "", &cols,
+            &[], &[], &[], &[], &pg_part, &[], &[],
+        );
+        assert!(
+            pg_sql.contains(") PARTITION BY RANGE (id) WITH (fillfactor = 80);"),
+            "{pg_sql}"
+        );
+
+        // MySQL 分区表：PARTITION BY … PARTITIONS n 排在表选项（COMMENT=…）之后。
+        let my_part = DesignOptions {
+            table_kind: 2,
+            partition_strategy: "hash".into(),
+            partition_key: "id".into(),
+            partition_count: "8".into(),
+            comment: "分区表".into(),
+            ..Default::default()
+        };
+        let my_sql = design_create_sql_at(
+            mock::DbKind::MySql, "", "t", "", &cols,
+            &[], &[], &[], &[], &my_part, &[], &[],
+        );
+        assert!(
+            my_sql.contains(") COMMENT='分区表' PARTITION BY HASH(id) PARTITIONS 8;"),
+            "{my_sql}"
+        );
+    }
+
+    #[test]
+    fn designer_table_kind_gate_rejects_unsupported() {
+        // 外部表：只有 PG 接，MySQL 挡下
+        let foreign = DesignOptions { table_kind: 1, foreign_server: "s".into(), ..Default::default() };
+        assert!(design_table_kind_gate(&foreign, mock::DbKind::MySql).is_some());
+        assert!(design_table_kind_gate(&foreign, mock::DbKind::PostgreSql).is_none());
+        // 外部表 PG 但没填服务器名 → 挡
+        let no_srv = DesignOptions { table_kind: 1, ..Default::default() };
+        assert!(design_table_kind_gate(&no_srv, mock::DbKind::PostgreSql).is_some());
+        // 分区表：PG / MySQL 接，SQL Server 挡
+        let part = DesignOptions {
+            table_kind: 2,
+            partition_strategy: "range".into(),
+            partition_key: "id".into(),
+            ..Default::default()
+        };
+        assert!(design_table_kind_gate(&part, mock::DbKind::PostgreSql).is_none());
+        assert!(design_table_kind_gate(&part, mock::DbKind::SqlServer).is_some());
+        // MySQL 分区要正整数分区数
+        let my_missing = DesignOptions { partition_count: "".into(), ..part.clone() };
+        assert!(design_table_kind_gate(&my_missing, mock::DbKind::MySql).is_some());
+        let my_bad = DesignOptions { partition_count: "0".into(), ..part.clone() };
+        assert!(design_table_kind_gate(&my_bad, mock::DbKind::MySql).is_some());
+        let my_ok = DesignOptions { partition_count: "4".into(), ..part.clone() };
+        assert!(design_table_kind_gate(&my_ok, mock::DbKind::MySql).is_none());
+        // 分区键空 / 策略非法 → 挡
+        let no_key = DesignOptions { partition_key: "".into(), ..part.clone() };
+        assert!(design_table_kind_gate(&no_key, mock::DbKind::PostgreSql).is_some());
+        let bad_strat = DesignOptions { partition_strategy: "key".into(), ..part.clone() };
+        assert!(design_table_kind_gate(&bad_strat, mock::DbKind::PostgreSql).is_some());
+        // 常规表：任何方言都不挡
+        assert!(design_table_kind_gate(&DesignOptions::default(), mock::DbKind::MySql).is_none());
+    }
+
+    #[test]
+    fn split_partkey_parses_pg_partkeydef() {
+        assert_eq!(split_partkey("RANGE (id)"), ("range".into(), "id".into()));
+        assert_eq!(split_partkey("LIST (country)"), ("list".into(), "country".into()));
+        // 表达式分区：括号套括号，键要带内层括号原样
+        assert_eq!(split_partkey("HASH ((a + b))"), ("hash".into(), "(a + b)".into()));
+        // 列名带引号原样保留
+        assert_eq!(split_partkey("RANGE (\"CreatedAt\")"), ("range".into(), "\"CreatedAt\"".into()));
+        // 解析不出键：策略小写、键空
+        assert_eq!(split_partkey("range"), ("range".into(), String::new()));
+    }
+
+    #[test]
+    fn alter_kw_foreign_only_for_pg() {
+        assert_eq!(design_alter_kw(mock::DbKind::PostgreSql, 1), "ALTER FOREIGN TABLE");
+        assert_eq!(design_alter_kw(mock::DbKind::PostgreSql, 0), "ALTER TABLE");
+        assert_eq!(design_alter_kw(mock::DbKind::PostgreSql, 2), "ALTER TABLE");
+        // 外部表是 PG 专属概念；MySQL 的 kind=1（构造出来的）不改关键字
+        assert_eq!(design_alter_kw(mock::DbKind::MySql, 1), "ALTER TABLE");
+    }
+
+    /// 编辑既有 PG 外部表：增量列操作要发 `ALTER FOREIGN TABLE`。
+    #[test]
+    fn apply_statements_use_alter_foreign_table_for_pg_foreign() {
+        let base_col = DesignCol { name: "id".into(), ty: "int4".into(), ..Default::default() };
+        let new_col = DesignCol { name: "city".into(), ty: "text".into(), ..Default::default() };
+        let opts = DesignOptions {
+            table_kind: 1,
+            foreign_server: "srv".into(),
+            ..Default::default()
+        };
+        let ds = DesignerState {
+            cols: vec![base_col.clone(), new_col],
+            baseline: vec![base_col],
+            options: opts.clone(),
+            baseline_options: opts,
+            ..Default::default()
+        };
+        let stmts = design_apply_statements(mock::DbKind::PostgreSql, "public", "ext_t", &ds)
+            .expect("外部表加列应可生成");
+        assert!(
+            stmts.iter().any(|s| s.starts_with("ALTER FOREIGN TABLE \"public\".\"ext_t\"")
+                && s.contains("ADD COLUMN")),
+            "{stmts:?}"
+        );
+        assert!(
+            !stmts.iter().any(|s| s.starts_with("ALTER TABLE ")),
+            "外部表不该出现裸 ALTER TABLE：{stmts:?}"
+        );
+    }
+
+    /// 编辑既有分区表：删分区键列挡下，说人话钉在分区键上。
+    #[test]
+    fn apply_statements_reject_dropping_partition_key() {
+        let id = DesignCol { name: "id".into(), ty: "int4".into(), ..Default::default() };
+        let city = DesignCol { name: "city".into(), ty: "text".into(), ..Default::default() };
+        let opts = DesignOptions {
+            table_kind: 2,
+            partition_strategy: "range".into(),
+            partition_key: "id".into(),
+            ..Default::default()
+        };
+        // 删掉分区键 id，只留 city
+        let ds = DesignerState {
+            cols: vec![city.clone()],
+            baseline: vec![id.clone(), city],
+            options: opts.clone(),
+            baseline_options: opts,
+            ..Default::default()
+        };
+        let err = design_apply_statements(mock::DbKind::PostgreSql, "", "logs", &ds)
+            .expect_err("删分区键必须被挡");
+        assert!(err.contains("分区键"), "{err}");
+    }
+
+    /// 表类型是固有属性：把已存在的常规表改成外部/分区要挡下。
+    #[test]
+    fn apply_statements_reject_table_kind_switch() {
+        let col = DesignCol { name: "id".into(), ty: "int4".into(), ..Default::default() };
+        let ds = DesignerState {
+            cols: vec![col.clone()],
+            baseline: vec![col.clone()],
+            options: DesignOptions { table_kind: 2, ..Default::default() },
+            baseline_options: DesignOptions::default(),
+            ..Default::default()
+        };
+        let err = design_apply_statements(mock::DbKind::PostgreSql, "", "t", &ds)
+            .expect_err("改表类型必须被挡");
+        assert!(err.contains("表类型"), "{err}");
+    }
+
+    #[test]
+    fn sqlite_rebuild_shape_column_redefine() {
+        let baseline = vec![
+            DesignCol { name: "id".into(), ty: "integer".into(), len: "".into(), pk: true, ..Default::default() },
+            DesignCol { name: "name".into(), ty: "text".into(), len: "".into(), ..Default::default() },
+        ];
+        let cols = vec![
+            DesignCol { name: "id".into(), ty: "integer".into(), len: "".into(), pk: true, ..Default::default() },
+            DesignCol { name: "name".into(), ty: "varchar".into(), len: "50".into(), ..Default::default() },
+            DesignCol { name: "email".into(), ty: "text".into(), len: "".into(), ..Default::default() },
+        ];
+        let idx = DesignIndex {
+            name: "ix_name".into(),
+            fields: vec![IndexField { name: "name".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let stmts = design_sqlite_rebuild_statements(
+            "users", &cols, &baseline, &DesignOptions::default(),
+            &[], &[], &[], &[idx], &[],
+        )
+        .unwrap();
+        let joined = stmts.join("\n");
+        assert!(joined.starts_with("PRAGMA foreign_keys = OFF;"), "{joined}");
+        assert!(
+            stmts.iter().any(|s| s.starts_with("CREATE TABLE \"_daro_new_users\"")),
+            "新表建临时名: {joined}"
+        );
+        assert!(joined.contains("\"name\" varchar(50)"), "改后的类型要进新表: {joined}");
+        assert!(joined.contains("PRIMARY KEY (\"id\")"), "主键内联进新表: {joined}");
+        // 复制公共列 id,name（不含新增的 email）
+        assert!(
+            joined.contains(
+                "INSERT INTO \"_daro_new_users\" (\"id\", \"name\")\nSELECT \"id\", \"name\" FROM \"users\";"
+            ),
+            "{joined}"
+        );
+        assert!(joined.contains("DROP TABLE \"users\";"), "{joined}");
+        assert!(
+            joined.contains("ALTER TABLE \"_daro_new_users\" RENAME TO \"users\";"),
+            "{joined}"
+        );
+        assert!(joined.contains("CREATE INDEX \"ix_name\" ON \"users\""), "索引改名后重建: {joined}");
+        assert!(joined.ends_with("PRAGMA foreign_keys = ON;"), "{joined}");
+        // 空表名挡下
+        assert!(design_sqlite_rebuild_statements(
+            "", &cols, &baseline, &Default::default(), &[], &[], &[], &[], &[]
+        )
+        .is_err());
+    }
+
     /// SQL Server 索引 DDL：`CREATE [UNIQUE] INDEX "name" ON "schema"."table" (cols)`，
     /// 绝不能带 PG 的 USING / CONCURRENTLY / WITH(fillfactor) / TABLESPACE / COMMENT ON INDEX，
     /// 列也只剩排序方向（DESC），不发 opclass / NULLS FIRST-LAST。
@@ -55446,7 +57508,7 @@ mod designer_tests {
                 a.conns[0].kind = mock::DbKind::ClickHouse;
                 a.conns[0].demo = true;
                 let before = a.opened.len();
-                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 0, 0), window, cx);
+                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 0, 0), 0, window, cx);
                 assert!(a.opened.len() > before, "ClickHouse 新建表设计器应打开");
                 let conn = a.conns[0].clone();
                 let tab = a.opened.last_mut().expect("有设计页签");
@@ -55476,7 +57538,7 @@ mod designer_tests {
                 a.conns[0].kind = mock::DbKind::Snowflake;
                 a.conns[0].demo = true;
                 let before = a.opened.len();
-                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 0, 0), window, cx);
+                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 0, 0), 0, window, cx);
                 assert_eq!(a.opened.len(), before, "Snowflake 只读引擎不该开新建设计器");
             });
         })
@@ -55747,7 +57809,7 @@ mod designer_tests {
         let (handle, app) = open_app(cx);
         cx.update_window(handle, |_, window, cx| {
             app.update(cx, |a, cx| {
-                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 0, 0), window, cx);
+                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 0, 0), 0, window, cx);
             });
             window.render_frame(cx);
             let name_cell = window.find("dcell/0/0").bounds();
@@ -56513,7 +58575,7 @@ COMMIT;"),
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             app.update(cx, |a, cx| {
-                a.open_new_designer(act, window, cx);
+                a.open_new_designer(act, 0, window, cx);
                 let tab = &mut a.opened[0];
                 let did = tab.did;
                 let ds = tab.dstate.as_mut().unwrap();
@@ -56541,7 +58603,7 @@ COMMIT;"),
 
         cx.update_window(handle, |_, window, cx| {
             app.update(cx, |a, cx| {
-                a.open_new_designer(act, window, cx);
+                a.open_new_designer(act, 0, window, cx);
                 let ds = a.opened[1].dstate.as_mut().unwrap();
                 ds.cols[0].name = "target_col".into();
                 ds.edits.clear();
@@ -56964,7 +59026,7 @@ COMMIT;"),
             window.render_frame(cx);
             // 新建表：没有索引 → 索引页应有一行空白种子行
             app.update(cx, |a, cx| {
-                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 0, 0), window, cx)
+                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 0, 0), 0, window, cx)
             });
             window.render_frame(cx);
             app.update(cx, |a, _| {
@@ -57902,6 +59964,7 @@ COMMIT;"),
                     columns: Vec::new(),
                     message: Some(msg.into()),
                     elapsed_ms: 0,
+                    fetch_ms: 0,
                     cell: (0, 0),
                     sel: None,
                     explain: false,
@@ -57956,6 +60019,7 @@ COMMIT;"),
                     columns: Vec::new(),
                     message: Some(msg.into()),
                     elapsed_ms: 0,
+                    fetch_ms: 0,
                     cell: (0, 0),
                     sel: None,
                     explain: false,
@@ -58028,6 +60092,7 @@ COMMIT;"),
                 columns: Vec::new(),
                 message: None,
                 elapsed_ms: 0,
+                fetch_ms: 0,
                 cell: (0, 0),
                 sel: None,
                 explain: false,
@@ -58259,7 +60324,7 @@ COMMIT;"),
         cx.update_window(handle, |_, window, cx| {
             app.update(cx, |a, cx| {
                 a.conns[0].kind = mock::DbKind::PostgreSql;
-                a.open_new_designer(Act::Obj(0, 0, 0, 0, 0), window, cx);
+                a.open_new_designer(Act::Obj(0, 0, 0, 0, 0), 0, window, cx);
             });
             window.render_frame(cx);
             assert!(window.try_find("dprop-row/排序规则").is_some());
@@ -58341,7 +60406,8 @@ COMMIT;"),
         col.ty = "text[][]".into();
         col.collation = "C".into();
         col.default = "'{}'".into();
-        let statements = design_col_alter(PostgreSql, "\"tbl\"", &col, &before).unwrap();
+        let statements =
+            design_col_alter(PostgreSql, "\"tbl\"", "ALTER TABLE", &col, &before).unwrap();
         assert!(statements[0].contains("DROP IDENTITY"));
         assert!(statements[1].contains("TYPE text[][] COLLATE \"C\""));
         assert!(statements.last().unwrap().contains("SET DEFAULT '{}'"));
@@ -60107,7 +62173,7 @@ COMMIT;"),
             });
             // 每次触发都开新页签，不去重（参考界面同款）
             app.update(cx, |a, cx| {
-                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 0, 0), window, cx)
+                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 0, 0), 0, window, cx)
             });
             app.update(cx, |a, _| {
                 assert_eq!(a.opened.len(), 2);
@@ -61449,6 +63515,60 @@ COMMIT;"),
         assert_eq!(cx.windows().len(), base, "关掉结构同步窗应只剩主窗");
     }
 
+    /// 「工具 ▸ 数据传输...」已从死标签接真：点下去弹出数据传输窗，关闭只剩主窗。
+    #[gpui_kit::test]
+    fn tools_data_transfer_opens_window(cx: &mut TestAppContext) {
+        isolate_store("datatransfermenu");
+        let (handle, _app) = open_app(cx);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("title-menu", cx);
+            window.render_frame(cx);
+            window.click("工具", cx);
+        })
+        .unwrap();
+        let base = cx.windows().len();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // 顶层第 1 行（0 基下标 0）是「数据传输...」
+            window.within("popup-menu").click(0usize, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let windows = cx.windows();
+        assert_eq!(windows.len(), base + 1, "点「数据传输...」应弹出数据传输窗");
+        let win = *windows.last().unwrap();
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("dt-close", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        settle(cx, handle);
+        assert_eq!(cx.windows().len(), base, "关掉数据传输窗应只剩主窗");
+    }
+
+    /// 语言切换落 connections.json，并即时改全局 `i18n::lang()`；测完切回中文，别污染别的用例。
+    #[gpui_kit::test]
+    fn language_switch_persists_and_applies(cx: &mut TestAppContext) {
+        let _lang = crate::i18n::lock_lang();
+        crate::i18n::set_lang(crate::i18n::Lang::Chinese);
+        isolate_store("i18n-lang");
+        let (_handle, app) = open_app(cx);
+        assert_eq!(app.update(cx, |a, _| a.language.clone()), "zh");
+        assert_eq!(crate::i18n::t("sc.title"), "结构同步");
+        app.update(cx, |a, cx| a.toggle_language(cx));
+        assert_eq!(crate::i18n::lang(), crate::i18n::Lang::English);
+        assert_eq!(crate::i18n::t("sc.title"), "Schema Sync");
+        let store = load_store().expect("connections.json 应已写出");
+        assert_eq!(store.language, "en", "切换要落盘");
+        // 切回中文，收尾复原全局状态
+        app.update(cx, |a, cx| a.toggle_language(cx));
+        assert_eq!(crate::i18n::lang(), crate::i18n::Lang::Chinese);
+    }
+
     /// 页脚那条报错文案再长也不能把「比较」按钮顶出窗口：驱动报错的整段原文
     /// 不换行排在页脚时，会把首屏撑得比窗口还宽，按钮落到窗口外，
     /// 要拖动窗口大小才看得见。
@@ -61495,6 +63615,9 @@ COMMIT;"),
     /// 比较页要出来，增量脚本里要有 ADD COLUMN 与建表语句。
     #[gpui_kit::test]
     fn structure_compare_sqlite_round_trip(cx: &mut TestAppContext) {
+        // 语言是进程级静态：本用例断言中文标签，持锁并钉死中文，避免与语言切换用例并发改写。
+        let _lang = crate::i18n::lock_lang();
+        crate::i18n::set_lang(crate::i18n::Lang::Chinese);
         isolate_store("structcompare-sqlite");
         let (handle, app) = open_app(cx);
         let (mut src_conn, src_path) = sqlite_fixture(
@@ -61536,7 +63659,7 @@ COMMIT;"),
             cx.run_until_parked();
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        // 范围勾选按引擎收放：SQLite 只有表和视图；全勾掉后点「比较」应停在首屏
+        // 范围勾选按引擎收放：SQLite 有表、视图与触发器；全勾掉后点「比较」应停在首屏
         cx.update_window(dialog, |_, window, cx| {
             window.render_frame(cx);
             window.click("sc-options", cx);
@@ -61548,6 +63671,10 @@ COMMIT;"),
             assert!(
                 window.within("popup-menu").try_find_by_label("视图").is_some(),
                 "要有「视图」"
+            );
+            assert!(
+                window.within("popup-menu").try_find_by_label("触发器").is_some(),
+                "SQLite 也要有「触发器」"
             );
             assert!(
                 window
@@ -61570,9 +63697,14 @@ COMMIT;"),
             window.within("popup-menu").click(0usize, cx);
             window.render_frame(cx);
             let opts = dialog_view.read(cx).debug_opts();
-            assert_eq!(opts, [false, true, true, true, true], "点「表」要取消勾选：{opts:?}");
+            assert_eq!(
+                opts,
+                [false, true, true, true, true, true],
+                "点「表」要取消勾选：{opts:?}"
+            );
             dialog_view.update(cx, |this, cx| {
                 this.debug_set_scope(false, false);
+                this.debug_set_triggers(false);
                 cx.notify();
             });
             window.click("sc-run", cx);
@@ -61586,6 +63718,7 @@ COMMIT;"),
         );
         dialog_view.update(cx, |this, cx| {
             this.debug_set_scope(true, true);
+            this.debug_set_triggers(true);
             cx.notify();
         });
         cx.update_window(dialog, |_, window, cx| {
@@ -66156,7 +68289,7 @@ mod tree_menu_tests {
             app.update(cx, |a, cx| {
                 a.conns = mock::connections().to_vec();
                 a.groups.clear();
-                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 1, 0), window, cx);
+                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 1, 0), 0, window, cx);
                 let t = a.opened.last().expect("新建视图要开一个设计器页签");
                 assert!(
                     t.design && t.cat == 1 && t.obj == usize::MAX,
@@ -68813,8 +70946,11 @@ mod ui_flows {
         })
         .unwrap();
     }
-
 }
+
+/// 「显示 ▸」网格外观项（缩放 / 行高 / 列宽 / 冻结列）的功能落点：菜单写当前数据
+/// 网格页签的显示参数，冻结列在网格上叠固定层。默认（frozen=0）布局逐像素不变。
+
 
 
 #[cfg(test)]
@@ -69486,6 +71622,88 @@ mod idle_category_tests {
 
             window.click("查询", cx);
             app.update(cx, |a, _| assert_eq!(a.pane_cat(), Some(4), "再切查询分类"));
+        })
+        .unwrap();
+    }
+
+    /// 点功能区分类时若停在数据 / 查询页签上，必须把「对象」页顶回前台：
+    /// 否则清单更新了却被页签挡着，看起来像没切换。
+    #[gpui_kit::test]
+    fn ribbon_category_switch_brings_object_pane_front(cx: &mut TestAppContext) {
+        isolate_store("idlecattab");
+        let (handle, app) = open_app(cx);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.update(cx, |a, cx| {
+                a.conns[0].connected = true;
+                // 先停在一张表的数据页上（口径同 opening_db_or_schema_switches_object_pane）
+                a.open_object(Act::Obj(0, 0, NO_SCHEMA, 0, 0), cx);
+                assert_eq!(a.active_tab, 1, "前置：停在数据页签");
+            });
+            window.click("函数", cx);
+            app.update(cx, |a, _| {
+                assert_eq!(a.active_tab, 0, "点分类必须把对象页顶回前台");
+                assert_eq!(a.pane_cat(), Some(3), "面板同时落到函数分类");
+            });
+        })
+        .unwrap();
+    }
+
+    /// 树没停在节点上（根 / 分组行）时，磁贴组跟「当前激活库」的引擎收放：
+    /// 唯一一条已连接连接就按它的引擎收（SQLite 的实体化视图 / 函数整格消失）；
+    /// 多台已连 / 全未连分不清引擎上下文，磁贴全摆。
+    #[gpui_kit::test]
+    fn ribbon_tiles_follow_active_engine_without_selection(cx: &mut TestAppContext) {
+        isolate_store("idlecatengine");
+        let (handle, app) = open_app(cx);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let pg = mock::Connection::new(
+                "engine-pg",
+                DbKind::PostgreSql,
+                "127.0.0.1",
+                5432u16,
+                "",
+                "u",
+                "",
+                "",
+                false,
+            );
+            let lite = mock::Connection::new(
+                "engine-sqlite",
+                DbKind::SQLite,
+                "",
+                0u16,
+                "",
+                "",
+                "",
+                "",
+                false,
+            );
+            app.update(cx, |a, _| {
+                a.conns = vec![pg, lite];
+                a.groups.clear();
+                a.sel = Act::Root;
+            });
+            // 全未连：没有引擎上下文，磁贴全摆
+            app.update(cx, |a, _| {
+                assert!(a.ribbon_tile_shown(4), "无上下文时实体化视图摆出来");
+                assert!(a.ribbon_tile_shown(5), "无上下文时函数摆出来");
+            });
+            // 唯一一条已连接的是 SQLite：函数 / 实体化视图整格消失
+            app.update(cx, |a, _| a.conns[1].connected = true);
+            app.update(cx, |a, _| {
+                assert!(!a.ribbon_tile_shown(4), "SQLite 没有实体化视图");
+                assert!(!a.ribbon_tile_shown(5), "SQLite 没有函数");
+                assert!(a.ribbon_tile_shown(2), "表那格照旧");
+                assert!(a.ribbon_tile_shown(8), "查询那格照旧");
+            });
+            // 再连上 PG：两条已连分不清「当前激活库」，磁贴回到全摆
+            app.update(cx, |a, _| a.conns[0].connected = true);
+            app.update(cx, |a, _| {
+                assert!(a.ribbon_tile_shown(4));
+                assert!(a.ribbon_tile_shown(5));
+            });
         })
         .unwrap();
     }
@@ -71360,7 +73578,7 @@ mod explain_tests {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             app.update(cx, |a, cx| {
-                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 1, 0), window, cx)
+                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 1, 0), 0, window, cx)
             });
             window.render_frame(cx);
             app.update(cx, |a, _| {
@@ -71433,7 +73651,7 @@ mod explain_tests {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             app.update(cx, |a, cx| {
-                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 1, 0), window, cx);
+                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 1, 0), 0, window, cx);
                 let ds = a.opened.last_mut().unwrap().dstate.as_mut().unwrap();
                 ds.preview = Some(DesignPreview {
                     outcome: QueryOutcome {
@@ -71444,6 +73662,7 @@ mod explain_tests {
                         columns: vec![db_types::ColMeta::new("QUERY PLAN", "TEXT", false)],
                         message: None,
                         elapsed_ms: 3,
+                        fetch_ms: 0,
                         cell: (0, 0),
                         sel: None,
                         explain: true,
@@ -71486,7 +73705,7 @@ mod explain_tests {
                 .as_demo()];
                 a.groups.clear();
                 a.sel = Act::Conn(0);
-                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 1, 0), window, cx);
+                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 1, 0), 0, window, cx);
             });
             window.render_frame(cx);
             assert!(window.try_find("dsub/0").is_some(), "定义");
@@ -71595,7 +73814,7 @@ mod explain_tests {
                 .as_demo()];
                 a.groups.clear();
                 a.sel = Act::Conn(0);
-                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 1, 0), window, cx);
+                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 1, 0), 0, window, cx);
             });
             window.render_frame(cx);
             assert!(window.try_find("dsub/0").is_some(), "定义");
@@ -71633,7 +73852,7 @@ mod explain_tests {
                 .as_demo()];
                 a.groups.clear();
                 a.sel = Act::Conn(0);
-                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 1, 0), window, cx);
+                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 1, 0), 0, window, cx);
             });
             window.render_frame(cx);
             assert!(window.try_find("dsub/2").is_some(), "高级子标签");
@@ -71712,7 +73931,7 @@ mod explain_tests {
                 .as_demo()];
                 a.groups.clear();
                 a.sel = Act::Conn(0);
-                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 1, 0), window, cx);
+                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 1, 0), 0, window, cx);
             });
             window.render_frame(cx);
             assert!(window.try_find("dsub/2").is_none(), "MySQL 视图没有高级");
@@ -71746,7 +73965,7 @@ mod explain_tests {
                 .as_demo()];
                 a.groups.clear();
                 a.sel = Act::Conn(0);
-                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 1, 0), window, cx);
+                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 1, 0), 0, window, cx);
             });
             window.render_frame(cx);
             assert!(window.try_find("dsub/3").is_some(), "注释子标签");
@@ -71810,7 +74029,7 @@ mod explain_tests {
                 .as_demo()];
                 a.groups.clear();
                 a.sel = Act::Conn(0);
-                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 1, 0), window, cx);
+                a.open_new_designer(Act::Obj(0, 0, NO_SCHEMA, 1, 0), 0, window, cx);
             });
             window.render_frame(cx);
             window.click("dsub/4", cx);
@@ -72653,5 +74872,241 @@ mod save_password_tests {
         let back: Connection = serde_json::from_str(legacy).unwrap();
         assert!(back.save_password, "缺字段要按「已保存口令」读");
         assert_eq!(back.password, "p");
+    }
+}
+
+/// 「显示 ▸」网格外观项（缩放 / 行高 / 列宽 / 冻结列）的功能落点。
+#[cfg(test)]
+mod grid_display_tests {
+    use super::*;
+    use crate::ui_test_support::{isolate_store, open_app};
+    use gpui_kit::TestAppContext;
+    use gpui_kit::test::TestWindowExt;
+    use core::prelude::v1::test;
+
+    /// 打开一张 n 列演示数据表并返回其页签下标。
+    fn open_grid(cx: &mut TestAppContext, handle: AnyWindowHandle, app: &Entity<DaroApp>, cols: usize) -> usize {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.update(cx, |a, cx| a.open_object(Act::Obj(0, 0, NO_SCHEMA, 0, 0), cx));
+            window.render_frame(cx);
+            let ix = app.update(cx, |a, cx| {
+                let ix = a
+                    .opened
+                    .iter()
+                    .position(|t| !t.design && !t.query && !t.cols.is_empty())
+                    .or_else(|| a.opened.iter().position(|t| !t.design && !t.query))
+                    .unwrap_or(0);
+                a.active_tab = ix + 1;
+                let t = &mut a.opened[ix];
+                t.cols = (0..cols)
+                    .map(|i| db_types::ColMeta::new(format!("c{i}"), "int", false))
+                    .collect();
+                t.data = Arc::new(
+                    (0..4)
+                        .map(|r| Arc::new((0..cols).map(|c| format!("r{r}c{c}")).collect()))
+                        .collect(),
+                );
+                t.baseline = t.data.clone();
+                t.col_order.clear();
+                t.col_widths.clear();
+                t.cell = (0, 0);
+                t.grid_zoom = 1.;
+                t.grid_row_h = T_ROW_H;
+                t.frozen_cols = 0;
+                cx.notify();
+                ix
+            });
+            window.render_frame(cx);
+            ix
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn fetch_secs_text_gates_on_real_measurement() {
+        // 未分时（0）→ 横杠；分时（>0）→ 秒 + 三位小数。
+        assert_eq!(fetch_secs_text(0), "—");
+        assert_eq!(fetch_secs_text(16), query_secs_text(16));
+        assert_eq!(fetch_secs_text(16), "0.016s");
+    }
+
+    #[gpui_kit::test]
+    fn grid_zoom_and_row_height_write_active_tab(cx: &mut TestAppContext) {
+        isolate_store("griddisp_zoom");
+        let (handle, app) = open_app(cx);
+        let ix = open_grid(cx, handle, &app, 6);
+        app.update(cx, |a, cx| a.grid_zoom_to(1.5, cx));
+        app.update(cx, |a, cx| a.grid_row_h_to(28., cx));
+        app.read_with(cx, |a, _| {
+            assert_eq!(a.opened[ix].grid_zoom, 1.5);
+            assert_eq!(a.opened[ix].grid_row_h, 28.);
+            let (z, rh, fr) = a.grid_display_state();
+            assert_eq!((z, rh), (1.5, 28.));
+            assert_eq!(fr, 0);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn grid_freeze_here_pins_left_and_unfreeze_clears(cx: &mut TestAppContext) {
+        isolate_store("griddisp_freeze");
+        let (handle, app) = open_app(cx);
+        let ix = open_grid(cx, handle, &app, 8);
+        app.update(cx, |a, _| a.opened[ix].cell = (0, 2));
+        app.update(cx, |a, cx| a.grid_freeze_here(cx));
+        app.read_with(cx, |a, _| assert_eq!(a.opened[ix].frozen_cols, 3));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("table-grid-inner").is_some(), "数据网格未渲染");
+            assert!(window.try_find("grid-frozen-head").is_some(), "冻结后应有固定表头层");
+            assert!(window.try_find("grid-frozen-body").is_some(), "冻结后应有固定表体层");
+        })
+        .unwrap();
+        app.update(cx, |a, cx| a.grid_unfreeze(cx));
+        app.read_with(cx, |a, _| assert_eq!(a.opened[ix].frozen_cols, 0));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("grid-frozen-head").is_none(), "解除后不该有固定层");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn grid_col_width_override_wins_then_resets(cx: &mut TestAppContext) {
+        isolate_store("griddisp_colw");
+        let (handle, app) = open_app(cx);
+        let ix = open_grid(cx, handle, &app, 5);
+        app.update(cx, |a, _| a.opened[ix].cell = (0, 1));
+        app.update(cx, |a, cx| a.grid_set_col_width(240., cx));
+        app.read_with(cx, |a, _| {
+            let t = &a.opened[ix];
+            assert_eq!(t.col_widths.get(&1).copied(), Some(240.));
+            assert_eq!(t.col_width(1, 56.), 240.);
+            assert_eq!(t.col_width(0, 56.), 56.);
+        });
+        app.update(cx, |a, cx| a.grid_reset_col_width(cx));
+        app.read_with(cx, |a, _| {
+            assert!(a.opened[ix].col_widths.get(&1).is_none());
+            assert_eq!(a.opened[ix].col_width(1, 56.), 56.);
+        });
+    }
+
+    /// 就地编辑一格的完整回合：双击开编辑 → 写值 → 回车提交。
+    fn edit_cell(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        app: &Entity<DaroApp>,
+        cell_id: &'static str,
+        value: &str,
+    ) {
+        cx.update_window(handle, |_, window, cx| {
+            window.double_click(cell_id, cx);
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            app.update(cx, |a, cx| {
+                let input = a.cell_editing.as_ref().unwrap().input.clone();
+                input.update(cx, |s, cx| s.set_value(value, window, cx));
+            });
+            window.press("enter", cx);
+        })
+        .unwrap();
+    }
+
+    /// 「撤销栈合并」：同一格连续编辑并成一步（一次撤销直落最初原值）；
+    /// 换到别的格再编辑另起一步。
+    #[gpui_kit::test]
+    fn grid_undo_coalesces_repeated_same_cell_edit(cx: &mut TestAppContext) {
+        isolate_store("griddisp_coalesce");
+        let (handle, app) = open_app(cx);
+        let ix = open_grid(cx, handle, &app, 6);
+        let base = app.update(cx, |a, _| a.opened[ix].data[0][1].clone());
+        let orig20 = app.update(cx, |a, _| a.opened[ix].data[2][0].clone());
+        // 第一次编辑 cell/0/1 → 入一步
+        edit_cell(cx, handle, &app, "cell/0/1", "A");
+        app.read_with(cx, |a, _| {
+            assert_eq!(a.opened[ix].data[0][1], "A");
+            assert_eq!(a.opened[ix].undo.len(), 1);
+        });
+        // 同格再编辑 → 合并，栈长不变
+        edit_cell(cx, handle, &app, "cell/0/1", "B");
+        app.read_with(cx, |a, _| {
+            assert_eq!(a.opened[ix].data[0][1], "B");
+            assert_eq!(a.opened[ix].undo.len(), 1, "同格连续编辑合并为一步");
+        });
+        // 换到别的格 → 另起一步
+        edit_cell(cx, handle, &app, "cell/2/0", "C");
+        app.read_with(cx, |a, _| {
+            assert_eq!(a.opened[ix].undo.len(), 2, "换格编辑另起一步");
+        });
+        // 撤销两步：第一步回到「同格 B」并撤销 C；第二步把合并的 B 直落原值
+        app.update(cx, |a, cx| a.grid_undo(cx));
+        app.read_with(cx, |a, _| {
+            assert_eq!(a.opened[ix].data[0][1], "B");
+            assert_eq!(a.opened[ix].data[2][0], orig20, "另起一步撤销只退 C");
+        });
+        app.update(cx, |a, cx| a.grid_undo(cx));
+        app.read_with(cx, |a, _| {
+            assert_eq!(a.opened[ix].data[0][1], base, "合并的两格编辑一次撤销直落原值");
+            assert_eq!(a.opened[ix].undo.len(), 0);
+        });
+    }
+
+    /// 「显示 ▸」缩放 / 行高 / 冻结 / 列宽写进 `table_layouts`，关页重开同表回填。
+    #[gpui_kit::test]
+    fn grid_display_params_persist_across_reopen(cx: &mut TestAppContext) {
+        isolate_store("griddisp_persist");
+        let (handle, app) = open_app(cx);
+        let ix = open_grid(cx, handle, &app, 8);
+        let key = app.update(cx, |a, _| a.grid_layout_key(&a.opened[ix]).unwrap());
+        // 改缩放 / 行高 / 冻结（cell.1=2 → 冻结 3 列）/ 列宽（cell.1=1 → 200）
+        app.update(cx, |a, _| a.opened[ix].cell = (0, 2));
+        app.update(cx, |a, cx| a.grid_zoom_to(1.5, cx));
+        app.update(cx, |a, cx| a.grid_row_h_to(28., cx));
+        app.update(cx, |a, cx| a.grid_freeze_here(cx));
+        app.update(cx, |a, _| a.opened[ix].cell = (0, 1));
+        app.update(cx, |a, cx| a.grid_set_col_width(200., cx));
+        // 写进了布局缓存
+        app.read_with(cx, |a, _| {
+            let lay = &a.table_layouts[&key];
+            assert_eq!(lay.grid_zoom, 1.5);
+            assert_eq!(lay.grid_row_h, 28.);
+            assert_eq!(lay.frozen_cols, 3);
+            assert_eq!(lay.widths.get(&1).copied(), Some(200.));
+        });
+        // 关掉再重开同一张表 → 从缓存回填
+        app.update(cx, |a, _| a.close_tab(ix));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.update(cx, |a, cx| a.open_object(Act::Obj(0, 0, NO_SCHEMA, 0, 0), cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let ix2 = app.update(cx, |a, _| {
+            a.opened
+                .iter()
+                .position(|t| !t.design && !t.query && !t.cols.is_empty())
+                .unwrap()
+        });
+        app.read_with(cx, |a, _| {
+            let t = &a.opened[ix2];
+            assert_eq!(t.grid_zoom, 1.5, "重开恢复缩放");
+            assert_eq!(t.grid_row_h, 28., "重开恢复行高");
+            assert_eq!(t.frozen_cols, 3, "重开恢复冻结列");
+            assert_eq!(t.col_widths.get(&1).copied(), Some(200.), "重开恢复列宽");
+        });
+    }
+
+    /// 旧存档（缺新字段）反序列化回落到默认，不会因新增字段炸开。
+    #[test]
+    fn table_layout_legacy_json_falls_back_to_defaults() {
+        let old = r#"{"widths":{"1":120.0},"order":[0,1]}"#;
+        let lay: TableLayout = serde_json::from_str(old).unwrap();
+        assert_eq!(lay.grid_zoom, 1.0);
+        assert_eq!(lay.grid_row_h, T_ROW_H);
+        assert_eq!(lay.frozen_cols, 0);
+        assert_eq!(lay.widths.get(&1).copied(), Some(120.));
     }
 }

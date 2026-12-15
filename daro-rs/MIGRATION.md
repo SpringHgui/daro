@@ -21,13 +21,16 @@
 | `db_metadata.dart` / `table_view.dart` | 无 | ⬜ |
 | 连接文件导入（.ncx + .ano） | `.ncx` 解析 + 密码解密、`.ano`（Redis base64 JSON）导入导出均已迁移 | ✅ |
 | 连接文件导出 | ✅（生成 + 导出向导 + 保存对话框，含 `.ano`） | ✅ |
-| `csv_codec.dart` / `db_export.dart` / `db_import.dart` | 结果导出五种文本格式（txt/csv/json/xml/html）+ 数据导入向导已迁移；表数据导出向导、SQL 格式导出未做 | 🔶 |
+| `csv_codec.dart` / `db_export.dart` / `db_import.dart` | 结果导出五种文本格式（txt/csv/json/xml/html）+ 数据导入向导已迁移；表数据导出（`table_export.rs`，TXT/CSV/JSON/XML/HTML/SQL）已实现，本轮对齐 Navicat 黑盒逻辑（SQL 完整/延伸插入 + 事务、JSON `RECORDS` 传统格式、XML 属性格式）；Excel/Access/Parquet 等企业格式未做 | 🔶 |
 | `sql_split.dart` | 已迁移（`split_sql` 口径 + `DELIMITER x` 结束符切换 + T-SQL `GO [n]` 批处理分隔符，纯函数用例覆盖） | ✅ |
 | `sql_completions.dart` | ✅ 本轮迁移（词表 + 前缀匹配 + 弹层实机可用） | ✅ |
 | `lib/theme/sql_highlight.dart` | ✅ 本轮迁移（词法 + 固定配色 + 编辑器高亮适配） | ✅ |
 | `table_design.dart` / `view_rule_dialog` / `function_wizard` | 表设计器 10 个子页全部迁完（字段/索引/外键/唯一键/检查/排除/规则/触发器/选项/注释）+ SQL 预览；真库表打开设计页会反查真实结构（SQLite pragma / MySQL information_schema / PG pg_catalog）；视图/实体化视图「定义」页已迁；ALTER 差异未做 | 🔶 |
-| `schema_sync.dart` | 无 | ⬜ |
-| `connection_store.dart` / `theme_store.dart` / `locale_store.dart` | `connections.json` 已有；主题随连接一起存；无语言存储 | 🔶 |
+| `schema_sync.dart` | 已实现（`structure_compare.rs`，工具 ▸ 结构同步…）：三页向导（选源/目标+比较范围 → 分组差异树+DDL 比较/部署脚本 → 逐条执行），增量脚本对齐源端。支持 **MySQL / PostgreSQL / SQLite / SQL Server / Oracle**：本轮补上后两者——`read_sqlserver_design`（sys.* 目录）/`read_oracle_design`（ALL_* 字典）反查进共用的 `DesignMeta`，比较与建表/改列/索引/外键脚本复用已有方言分支；视图/例程/触发器取数各加两方言（SQL Server `information_schema`+`OBJECT_DEFINITION`、Oracle `ALL_VIEWS`/`ALL_SOURCE`/`DBMS_METADATA.GET_DDL`，LONG 列全部绕开：视图走 GET_DDL、默认值走内联 `WITH FUNCTION`、检查走 `SEARCH_CONDITION_VC`），Oracle 走 `CREATE OR REPLACE` 且 DROP 无 `IF EXISTS`。触发器按完整 CREATE 正文比对；数据仍不参与。**已用本地 docker 真库端到端验证**（SQL Server 自比 + 双模式差异、Oracle 自比均通过；真库跑还修了一个跨引擎的触发器误判「修改」bug 与三处 Oracle LONG 列问题），详见 DETAILS.md 2026-12-09 节 | 🔶 |
+| `connection_store.dart` / `theme_store.dart` / `locale_store.dart` | `connections.json` 已有；主题随连接一起存；**本轮 i18n 地基**：`i18n.rs`（`Lang` zh/en + 全局当前语言 + `match` 式 zh/en 翻译表 + `t!` 宏 + 位置参数），语言落 `connections.json` 的 `language` 字段（缺省 zh），工具菜单末尾「语言 / Language」切换即时生效并重绘 | 🔶 |
+| 结构同步 / 数据传输对话框 i18n | 两对话框外壳文案（标题、页脚按钮、侧栏 / 字段标签、页签、分组标题、列头、复制 / 状态、连接信息块、下拉项）已接 `t!`；两对话框运行期可见提示（校验错误、比较中进度、部署完成/失败、清单读取失败、空态提示）已接带参 `L!`。**部署脚本注释里的类目名 / 状态名仍固定中文**（`cat_title`/`status.label`，产物不随界面语言变，与 `cat_ui` 分开） | 🔶 |
+| 主界面 / 菜单 i18n | 加了「中文原文即键」的就地翻译通道 `L!` / `tr_cn`（中文态字节级原样返回＝UI 测试零风险，英文态查 zh→en 表，表外内容如用户查询名原样透传）。**macOS 原生菜单**整树接入（`mi`/`sub`/`dead`/`ma` 等 helper 层套 `tr_cn` + 顶层菜单名）；**Windows/Linux 顶栏**：菜单条显示名 + 91 处静态 `PopupMenuItem::new("中文")`（经 `pmi` 集中替换，含右键菜单）。当前语言改**线程本地**（原进程级 AtomicU8 会让并发测试 / 后台线程读到错乱语言）。剩余：主窗口正文 chrome（`.child("…")` / 状态栏 / 工具栏 tooltip）与背景线程内构造的 `compare_objects` 提示，因方法调用括号不便批量替换 + 线程本地传播，留后续 | 🔶 |
+| `data_transfer.dart`（数据传输） | 本轮新引擎 `data_transfer.rs`（`plan_mapping` 按列名匹配 + `transfer_table` 读源→复用 `data_import::build_insert_batches` 分批写目标，带进度/取消）+ 对话框 `data_transfer_dialog.rs`（源/目标 连接→库→表 下拉 + 清空勾选 + 后台跑），工具菜单「数据传输…」两处（顶栏/macOS）已从死标签接真。SQL Server 真库整表搬迁已验证。未做：拖拽列映射、跨非默认模式、自动建表、NULL/空串区分 | 🔶 |
 | `result_grid_layout.dart` / `column_clipboard.dart` | 无（网格是简化版） | ⬜ |
 | `cell_value_view.dart` | ✅ 本轮迁移：底部「单元格编辑器」抽屉五页签（文本 / JSON / 十六进制 / 图像 / 网页）+ 折叠 / 关闭；纯逻辑在 `cell_value.rs` | ✅ |
 | `saved_query_store.dart` / `sql_file_run.dart` | ✅ 本轮迁移（`queries.json` 落盘 + 运行 SQL 文件对话框） | ✅ |
@@ -39,7 +42,7 @@
 | `app_state.dart`（3142 行） | 主状态在 `main.rs`（I0k 行）里，语义只覆盖子集 | 🔶 |
 | `connection_manager.dart` | mock 化的开关连接 | 🔶 |
 | `mcp_service.dart` + `lib/mcp/*` | 2026-11-10：`src/mcp/*`（策略/分类/工具）+ `src/bin/daro-mcpd.rs` 独立后台进程，Streamable HTTP 只听 127.0.0.1、每请求 Bearer 鉴权；7 个工具（连接/库/模式/表/字段/执行/预览），语句分类沿用 Flutter 版白名单口径；`get_schema_context` / 例程 3 个工具未做 | 🔶 |
-| `kv_manager.dart` + `kv_browser_page` | 无 | ⬜ |
+| `kv_manager.dart` + `kv_browser_page` | **已实现**（台账此前滞后）：`KvState` 键浏览页（SCAN + pattern/type 过滤 + 载入更多、value 读取/大值分页/编辑写回、hash 字段 HSCAN 过滤、TTL 设置/持久化、删键），入口是 Redis 库右键「浏览键」→ `open_kv_tab`。本轮用本机 docker 真 Redis（`daro-redis-probe`）跑通 `live_redis_scan_read_and_write_roundtrip`（scan + read + set→read→delete 往返），并修掉一个真服务器才暴露的驱动 bug：`scan` 对空页仍发 pipeline → redis-rs「empty command」→ 扫空库整次失败（mock 恒有键测不到） | 🔶 |
 | `cli_console.dart` / `command_line_page` | 无 | ⬜ |
 | `sub_window.dart` / `ime_suppressor.dart` | 对话框已是独立窗口；IME 未接 | 🔶 |
 

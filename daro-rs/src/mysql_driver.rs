@@ -551,6 +551,7 @@ fn take_page(
         }
     }
     Ok(SelectPage {
+        fetch_ms: 0,
         columns,
         rows,
         keys,

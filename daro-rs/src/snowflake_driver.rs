@@ -1033,6 +1033,7 @@ fn page_of(p: &Params, first: &Reply, columns: Vec<ColMeta>, max_rows: usize) ->
     rows.truncate(max_rows);
     let keys = vec![RowKey::new(); rows.len()];
     Ok(SelectPage {
+        fetch_ms: 0,
         columns: cols,
         rows,
         keys,

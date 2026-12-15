@@ -5,12 +5,13 @@
 //!
 //! 比较与生成永远不碰目标库；只有部署页的「开始」会在目标端执行脚本。
 //! 目标端多出的对象只给注释掉的 DROP，执行前会跳过这类纯注释语句；
-//! 表内删除列照常出语句但带警示注释。支持 MySQL / PostgreSQL / SQLite
-//! （[crate::read_design_meta] 覆盖的方言）；SQLite 没有例程，触发器与数据
-//! 不参与比较。
-//!
-//! 表结构按库 / 模式整批取回（MySQL 7 条、PostgreSQL 4 条目录查询），
-//! 不再逐表往返；视图定义与例程定义同样一次取回。
+//! 表内删除列照常出语句但带警示注释。支持 MySQL / PostgreSQL / SQLite /
+//! SQL Server / Oracle（[crate::read_design_meta] 覆盖的方言）；SQLite 没有例程。
+//! MySQL / PostgreSQL 的表结构按库 / 模式整批取回（MySQL 7 条、PG 4 条目录查询），
+//! SQL Server / Oracle 走 [crate::read_design_meta] 的逐表反查（口径与设计器一致）。
+//! 触发器按完整 CREATE 定义正文比对（MySQL `SHOW CREATE TRIGGER`、PG
+//! `pg_get_triggerdef`、SQL Server `OBJECT_DEFINITION`、Oracle
+//! `DBMS_METADATA.GET_DDL`、SQLite `sqlite_master`），数据不参与比较。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,7 +36,7 @@ use crate::palette::Palette;
 use crate::sql_preview;
 use crate::zed_icons;
 use crate::zed_icons::ZedIcon;
-use crate::{DaroApp, to_hsla, ui};
+use crate::{DaroApp, L, t, to_hsla, ui};
 
 /// 侧栏标题行高（「源（同步自）」/「目标（同步到）」）
 const SIDE_TITLE_H: f32 = 24.;
@@ -50,27 +51,41 @@ const BLOCK_GAP: f32 = 12.;
 /// 下拉面板最大高
 const MENU_MAX_H: f32 = 220.;
 
-/// 比较分类：0 表 / 1 视图 / 2 实体化视图 / 3 函数 / 4 存储过程。
+/// 比较分类：0 表 / 1 视图 / 2 实体化视图 / 3 函数 / 4 存储过程 / 5 触发器。
 const CAT_TABLE: u8 = 0;
 const CAT_VIEW: u8 = 1;
 const CAT_MATVIEW: u8 = 2;
 const CAT_FUNC: u8 = 3;
 const CAT_PROC: u8 = 4;
+const CAT_TRIGGER: u8 = 5;
 
 fn supports(kind: DbKind) -> bool {
-    matches!(kind, DbKind::MySql | DbKind::MariaDb | DbKind::PostgreSql | DbKind::SQLite)
+    matches!(
+        kind,
+        DbKind::MySql
+            | DbKind::MariaDb
+            | DbKind::PostgreSql
+            | DbKind::SQLite
+            | DbKind::SqlServer
+            | DbKind::Oracle
+    )
 }
 
 fn has_routines(kind: DbKind) -> bool {
-    matches!(kind, DbKind::MySql | DbKind::MariaDb | DbKind::PostgreSql)
+    matches!(
+        kind,
+        DbKind::MySql | DbKind::MariaDb | DbKind::PostgreSql | DbKind::SqlServer | DbKind::Oracle
+    )
 }
 
 /// 该引擎有没有这一类对象（首屏据此收放勾选项）。
 fn cat_supported(kind: DbKind, cat: u8) -> bool {
     match cat {
         CAT_TABLE | CAT_VIEW => supports(kind),
-        CAT_MATVIEW => kind == DbKind::PostgreSql,
+        // 物化视图：PG 与 Oracle 有（MySQL / SQL Server / SQLite 没有）
+        CAT_MATVIEW => matches!(kind, DbKind::PostgreSql | DbKind::Oracle),
         CAT_FUNC | CAT_PROC => has_routines(kind),
+        CAT_TRIGGER => supports(kind),
         _ => false,
     }
 }
@@ -83,6 +98,7 @@ struct CompareOptions {
     matviews: bool,
     funcs: bool,
     procs: bool,
+    triggers: bool,
 }
 
 impl Default for CompareOptions {
@@ -93,6 +109,7 @@ impl Default for CompareOptions {
             matviews: true,
             funcs: true,
             procs: true,
+            triggers: true,
         }
     }
 }
@@ -105,6 +122,7 @@ impl CompareOptions {
             CAT_MATVIEW => self.matviews,
             CAT_FUNC => self.funcs,
             CAT_PROC => self.procs,
+            CAT_TRIGGER => self.triggers,
             _ => false,
         }
     }
@@ -116,6 +134,7 @@ impl CompareOptions {
             CAT_MATVIEW => &mut self.matviews,
             CAT_FUNC => &mut self.funcs,
             CAT_PROC => &mut self.procs,
+            CAT_TRIGGER => &mut self.triggers,
             _ => return,
         };
         *slot = !*slot;
@@ -123,15 +142,20 @@ impl CompareOptions {
 
     /// 实际参比的分类：勾选 ∩ 该引擎支持，顺序即脚本里的分节顺序。
     fn cats(self, kind: DbKind) -> Vec<u8> {
-        [CAT_TABLE, CAT_VIEW, CAT_MATVIEW, CAT_FUNC, CAT_PROC]
+        [CAT_TABLE, CAT_VIEW, CAT_MATVIEW, CAT_FUNC, CAT_PROC, CAT_TRIGGER]
             .into_iter()
             .filter(|cat| self.get(*cat) && cat_supported(kind, *cat))
             .collect()
     }
 }
 
+/// 这一引擎有没有「模式」层（PG=public / SQL Server=dbo 等 schema / Oracle=owner）。
+/// MySQL 系与 SQLite、ClickHouse、MongoDB 把对象直接挂在库下，不需要模式选择。
 fn has_schema(kind: DbKind) -> bool {
-    kind == DbKind::PostgreSql
+    matches!(
+        kind,
+        DbKind::PostgreSql | DbKind::SqlServer | DbKind::Oracle
+    )
 }
 
 /// 首屏「服务器版本」：一条查询取引擎版本，读不到返回 None（界面显示 `--`）。
@@ -141,6 +165,8 @@ fn query_version(conn: &Connection, db: &str, schema: &str) -> Option<String> {
         DbKind::MySql | DbKind::MariaDb => "SELECT VERSION()",
         DbKind::PostgreSql => "SHOW server_version",
         DbKind::SQLite => "SELECT sqlite_version()",
+        DbKind::SqlServer => "SELECT @@VERSION",
+        DbKind::Oracle => "SELECT banner FROM v$version WHERE ROWNUM = 1",
         _ => return None,
     };
     let value = crate::meta_rows(&tg, sql)
@@ -165,6 +191,7 @@ struct ProfileFile {
     matviews: bool,
     funcs: bool,
     procs: bool,
+    triggers: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -492,10 +519,10 @@ enum GroupMode {
 }
 
 impl GroupMode {
-    fn label(self) -> &'static str {
+    fn label(self) -> String {
         match self {
-            GroupMode::Op => "按操作分组",
-            GroupMode::Category => "按对象类型分组",
+            GroupMode::Op => t!("sc.group_by_op"),
+            GroupMode::Category => t!("sc.group_by_cat"),
         }
     }
 }
@@ -521,10 +548,10 @@ impl Side {
         }
     }
 
-    fn title(self) -> &'static str {
+    fn title(self) -> String {
         match self {
-            Side::Src => "源（同步自）",
-            Side::Dst => "目标（同步到）",
+            Side::Src => t!("sc.source_of"),
+            Side::Dst => t!("sc.target_to"),
         }
     }
 }
@@ -537,11 +564,11 @@ enum Field {
 }
 
 impl Field {
-    fn label(self) -> &'static str {
+    fn label(self) -> String {
         match self {
-            Field::Conn => "连接:",
-            Field::Db => "数据库:",
-            Field::Schema => "模式:",
+            Field::Conn => t!("sc.field_conn"),
+            Field::Db => t!("sc.field_db"),
+            Field::Schema => t!("sc.field_schema"),
         }
     }
 
@@ -610,7 +637,7 @@ pub fn open_structure_compare(
     options.window_min_size = Some(size(px(760.), px(500.)));
     options.window_bounds = Some(WindowBounds::centered(size(px(1000.), px(660.)), cx));
     if let Some(titlebar) = options.titlebar.as_mut() {
-        titlebar.title = Some("结构同步".into());
+        titlebar.title = Some(t!("sc.title").into());
     }
     match gpui_kit::open_window(options, cx, move |window, cx| {
         cx.new(|cx| StructureCompare::new(parent, dark, window, cx))
@@ -634,7 +661,7 @@ pub(crate) struct StructureCompare {
     combo_needle: String,
     combo_active: Option<usize>,
     step: Step,
-    /// 首屏勾选的比较范围（表 / 视图 / 实体化视图 / 函数 / 存储过程）
+    /// 首屏勾选的比较范围（表 / 视图 / 实体化视图 / 函数 / 存储过程 / 触发器）
     opts: CompareOptions,
     busy: bool,
     cancel: Arc<AtomicBool>,
@@ -689,7 +716,7 @@ impl StructureCompare {
             .filter(|c| backend::is_real_conn(c) && supports(c.kind))
             .cloned()
             .collect();
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("筛选对象"));
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder(t!("sc.filter_objects")));
         cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
             if let InputEvent::Change = event {
                 this.needle = this.filter.read(cx).value().to_string();
@@ -808,13 +835,14 @@ impl StructureCompare {
 
     /// 无头用例读回比较范围勾选（按 CAT_* 顺序）。
     #[cfg(test)]
-    pub(crate) fn debug_opts(&self) -> [bool; 5] {
+    pub(crate) fn debug_opts(&self) -> [bool; 6] {
         [
             self.opts.tables,
             self.opts.views,
             self.opts.matviews,
             self.opts.funcs,
             self.opts.procs,
+            self.opts.triggers,
         ]
     }
 
@@ -823,6 +851,12 @@ impl StructureCompare {
     pub(crate) fn debug_set_scope(&mut self, tables: bool, views: bool) {
         self.opts.tables = tables;
         self.opts.views = views;
+    }
+
+    /// 无头用例单独开关触发器类目（触发器默认参与，验「一类都不勾」时要一并关掉）。
+    #[cfg(test)]
+    pub(crate) fn debug_set_triggers(&mut self, on: bool) {
+        self.opts.triggers = on;
     }
 
     /// 无头用例读回部署回执：语句数、成功数、是否还在执行。
@@ -912,7 +946,7 @@ impl StructureCompare {
                 let picker = self.picker_mut(side);
                 picker.dbs_loading = false;
                 picker.dbs.clear();
-                self.error = Some(format!("读取数据库清单失败：{e}"));
+                self.error = Some(L!("读取数据库清单失败：{0}", e));
             }
         }
         cx.notify();
@@ -973,7 +1007,7 @@ impl StructureCompare {
             Err(e) => {
                 picker.schemas.clear();
                 picker.schema.clear();
-                self.error = Some(format!("读取模式清单失败：{e}"));
+                    self.error = Some(L!("读取模式清单失败：{0}", e));
             }
         }
         cx.notify();
@@ -1039,28 +1073,28 @@ impl StructureCompare {
             return;
         }
         let Some((src, dst)) = self.side_specs() else {
-            self.error = Some("请先为源和目标各选好数据库（PostgreSQL 还要选模式）".into());
+            self.error = Some(L!("请先为源和目标各选好数据库（PostgreSQL 还要选模式）"));
             cx.notify();
             return;
         };
         if src.conn.kind != dst.conn.kind {
-            self.error = Some("源和目标必须是同一种数据库引擎".into());
+            self.error = Some(L!("源和目标必须是同一种数据库引擎"));
             cx.notify();
             return;
         }
         if src.conn.name == dst.conn.name && src.db == dst.db && src.schema == dst.schema {
-            self.error = Some("源与目标是同一个库，换个目标再比较".into());
+            self.error = Some(L!("源与目标是同一个库，换个目标再比较"));
             cx.notify();
             return;
         }
         if src.target().is_none() || dst.target().is_none() {
-            self.error = Some("该连接没有可用的查询驱动".into());
+            self.error = Some(L!("该连接没有可用的查询驱动"));
             cx.notify();
             return;
         }
         let opts = self.opts;
         if opts.cats(src.conn.kind).is_empty() {
-            self.error = Some("请至少勾选一类要比较的对象".into());
+            self.error = Some(L!("请至少勾选一类要比较的对象"));
             cx.notify();
             return;
         }
@@ -1221,18 +1255,18 @@ impl StructureCompare {
             return;
         }
         let Some((_, dst)) = self.side_specs() else {
-            self.error = Some("目标库信息已失效，请重新比较".into());
+            self.error = Some(L!("目标库信息已失效，请重新比较"));
             cx.notify();
             return;
         };
         let Some(tg) = dst.target() else {
-            self.error = Some("目标连接没有可用的查询驱动".into());
+            self.error = Some(L!("目标连接没有可用的查询驱动"));
             cx.notify();
             return;
         };
         let stmts = self.deploy_statements();
         if stmts.is_empty() {
-            self.error = Some("没有要执行的语句：先在比较页勾选对象".into());
+            self.error = Some(L!("没有要执行的语句：先在比较页勾选对象"));
             cx.notify();
             return;
         }
@@ -1294,19 +1328,16 @@ impl StructureCompare {
             self.deploy_skipped = total.saturating_sub(executed);
         }
         if let Some(f) = self.deploy_log.iter().find(|e| !e.ok) {
-            self.error = Some(format!("部署有失败语句：{}", f.msg));
+            self.error = Some(L!("部署有失败语句：{0}", f.msg));
         } else {
-            self.notice = Some(format!(
-                "部署完成：{executed} 条语句，{} ms",
-                self.deploy_ms
-            ));
+            self.notice = Some(L!("部署完成：{0} 条语句，{1} ms", executed, self.deploy_ms));
         }
         cx.notify();
     }
 
     fn save_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((src, dst)) = self.side_specs() else {
-            self.error = Some("先把源和目标选好再保存配置文件".into());
+            self.error = Some(L!("先把源和目标选好再保存配置文件"));
             cx.notify();
             return;
         };
@@ -1327,6 +1358,7 @@ impl StructureCompare {
             matviews: self.opts.matviews,
             funcs: self.opts.funcs,
             procs: self.opts.procs,
+            triggers: self.opts.triggers,
         };
         let dialog = rfd::AsyncFileDialog::new()
             .set_title("保存结构同步配置")
@@ -1384,6 +1416,7 @@ impl StructureCompare {
                 matviews: data.matviews,
                 funcs: data.funcs,
                 procs: data.procs,
+                triggers: data.triggers,
             };
             this.pending = [
                 Some((data.source.db, data.source.schema)),
@@ -1425,7 +1458,7 @@ impl StructureCompare {
                         .child("结构比较需要 MySQL / PostgreSQL / SQLite 的真实连接；演示连接不连库，不参与比较。"),
                 )
                 .child(
-                    ui::secondary_button("sc-empty-close", "关闭")
+                    ui::secondary_button("sc-empty-close", t!("common.close"))
                         .on_click(cx.listener(|_, _, window, _| window.remove_window())),
                 )
                 .into_any_element();
@@ -1442,9 +1475,9 @@ impl StructureCompare {
         let kind = self.conn(Side::Src).map(|c| c.kind);
         let busy = self.busy;
         let progress = if self.progress_total > 0 {
-            format!("比较中… {}/{}", self.progress_done, self.progress_total)
+            L!("比较中… {0}/{1}", self.progress_done, self.progress_total)
         } else {
-            "比较中…".to_string()
+            L!("比较中…")
         };
         let (status, status_color) = if let Some(e) = self.error.as_ref() {
             (e.clone(), bad_color(dark))
@@ -1452,17 +1485,17 @@ impl StructureCompare {
             (n.clone(), muted)
         } else {
             (
-                "脚本只供复核，daro 不会自动执行；触发器与数据不参与比较。".to_string(),
+                L!("脚本只供复核，daro 不会自动执行；数据不参与比较。"),
                 muted,
             )
         };
         let mut footer = ui::footer_bar(dark)
             .child(
-                ui::secondary_button("sc-save-profile", "保存配置文件")
+                ui::secondary_button("sc-save-profile", t!("sc.save_profile"))
                     .on_click(cx.listener(|this, _, window, cx| this.save_profile(window, cx))),
             )
             .child(
-                ui::secondary_button("sc-load-profile", "加载配置文件")
+                ui::secondary_button("sc-load-profile", t!("sc.load_profile"))
                     .on_click(cx.listener(|this, _, window, cx| this.load_profile(window, cx))),
             )
             .child(self.options_button(cx))
@@ -1478,7 +1511,7 @@ impl StructureCompare {
         if busy {
             footer = footer
                 .child(
-                    ui::secondary_button("sc-cancel", "取消").on_click(
+                    ui::secondary_button("sc-cancel", t!("common.cancel")).on_click(
                         cx.listener(|this, _, _, cx| {
                             this.cancel.store(true, Ordering::Relaxed);
                             cx.notify();
@@ -1492,7 +1525,7 @@ impl StructureCompare {
             footer = footer.child(
                 ui::primary_button_enabled(
                     "sc-run",
-                    "比较",
+                    t!("sc.compare"),
                     dark,
                     self.side_specs().is_some()
                         && kind.is_some_and(|k| !self.opts.cats(k).is_empty()),
@@ -1657,7 +1690,7 @@ impl StructureCompare {
             }))
             .text_size(px(12.))
             .text_color(if kind.is_some() { fg } else { muted })
-            .child(div().child("选项"))
+            .child(div().child(t!("sc.options")))
             .child(zed_icons::ic(ZedIcon::ChevronDown, 10., muted));
         let Some(kind) = kind else {
             return base.opacity(0.5).into_any_element();
@@ -1665,13 +1698,13 @@ impl StructureCompare {
         base.cursor_pointer()
             .dropdown_menu(move |menu, _, _| {
                 let mut menu = menu;
-                for cat in [CAT_TABLE, CAT_VIEW, CAT_MATVIEW, CAT_FUNC, CAT_PROC] {
+                for cat in [CAT_TABLE, CAT_VIEW, CAT_MATVIEW, CAT_FUNC, CAT_PROC, CAT_TRIGGER] {
                     if !cat_supported(kind, cat) {
                         continue;
                     }
                     let me = me.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(cat_title(cat))
+                        PopupMenuItem::new(cat_ui(cat))
                             .checked(opts.get(cat))
                             .on_click(move |_, _, cx| {
                                 me.update(cx, |this, cx| {
@@ -1759,21 +1792,21 @@ impl StructureCompare {
             _ => c.port.to_string(),
         });
         let rows = [
-            ("云名称", "--".to_string()),
+            (t!("sc.info_cloud"), "--".to_string()),
             (
-                "项目名称",
+                t!("sc.info_project"),
                 conn.and_then(|c| (!c.group.trim().is_empty()).then(|| c.group.clone()))
                     .unwrap_or_else(|| "--".to_string()),
             ),
             (
-                "连接类型",
+                t!("sc.info_type"),
                 conn.map(|c| kind_title(c.kind).to_string())
                     .unwrap_or_else(|| "--".to_string()),
             ),
-            ("连接名称", text(conn.map(|c| c.name.clone()))),
-            ("主机", text(host)),
-            ("端口", text(port)),
-            ("服务器版本", text(self.versions[side.ix()].clone())),
+            (t!("sc.info_name"), text(conn.map(|c| c.name.clone()))),
+            (t!("sc.info_host"), text(host)),
+            (t!("sc.info_port"), text(port)),
+            (t!("sc.info_server_ver"), text(self.versions[side.ix()].clone())),
         ];
         let count = rows.len();
         v_flex()
@@ -2207,7 +2240,7 @@ impl StructureCompare {
                 let me_op = me.clone();
                 let me_cat = me.clone();
                 menu.item(
-                    PopupMenuItem::new("按操作分组")
+                    PopupMenuItem::new(t!("sc.group_by_op"))
                         .checked(mode == GroupMode::Op)
                         .on_click(move |_, _, cx| {
                             me_op.update(cx, |this, cx| {
@@ -2217,7 +2250,7 @@ impl StructureCompare {
                         }),
                 )
                 .item(
-                    PopupMenuItem::new("按对象类型分组")
+                    PopupMenuItem::new(t!("sc.group_by_cat"))
                         .checked(mode == GroupMode::Category)
                         .on_click(move |_, _, cx| {
                             me_cat.update(cx, |this, cx| {
@@ -2273,7 +2306,7 @@ impl StructureCompare {
                     .flex_1()
                     .text_size(px(10.5))
                     .text_color(muted)
-                    .child("源对象"),
+                    .child(t!("sc.col_source")),
             )
             .child(
                 div()
@@ -2283,14 +2316,14 @@ impl StructureCompare {
                     .justify_center()
                     .text_size(px(10.5))
                     .text_color(muted)
-                    .child("操作"),
+                    .child(t!("sc.col_op")),
             )
             .child(
                 div()
                     .flex_1()
                     .text_size(px(10.5))
                     .text_color(muted)
-                    .child("目标对象"),
+                    .child(t!("sc.col_target")),
             );
         let rows = self.group_rows(cx);
         let all_row = self.all_row(cx);
@@ -2311,9 +2344,9 @@ impl StructureCompare {
             );
         let busy = self.busy;
         let progress = if self.progress_total > 0 {
-            format!("比较中… {}/{}", self.progress_done, self.progress_total)
+            L!("比较中… {0}/{1}", self.progress_done, self.progress_total)
         } else {
-            "比较中…".to_string()
+            L!("比较中…")
         };
         let (status, status_color) = if let Some(e) = self.error.as_ref() {
             (e.clone(), bad_color(dark))
@@ -2329,11 +2362,11 @@ impl StructureCompare {
         };
         let mut footer = ui::footer_bar(dark)
             .child(
-                ui::secondary_button("sc-save-profile", "保存配置文件")
+                ui::secondary_button("sc-save-profile", t!("sc.save_profile"))
                     .on_click(cx.listener(|this, _, window, cx| this.save_profile(window, cx))),
             )
             .child(
-                ui::secondary_button("sc-load-profile", "加载配置文件")
+                ui::secondary_button("sc-load-profile", t!("sc.load_profile"))
                     .on_click(cx.listener(|this, _, window, cx| this.load_profile(window, cx))),
             )
             .child(
@@ -2348,7 +2381,7 @@ impl StructureCompare {
         if busy {
             footer = footer
                 .child(
-                    ui::secondary_button("sc-cancel", "取消").on_click(
+                    ui::secondary_button("sc-cancel", t!("common.cancel")).on_click(
                         cx.listener(|this, _, _, cx| {
                             this.cancel.store(true, Ordering::Relaxed);
                             cx.notify();
@@ -2361,16 +2394,16 @@ impl StructureCompare {
         } else {
             footer = footer
                 .child(
-                    ui::secondary_button("sc-back", "上一步")
+                    ui::secondary_button("sc-back", t!("sc.prev"))
                         .on_click(cx.listener(|this, _, _, cx| this.back_to_setup(cx))),
                 )
                 .child(
-                    ui::secondary_button("sc-rerun", "重新比较")
+                    ui::secondary_button("sc-rerun", t!("sc.recompare"))
                         .on_click(cx.listener(|this, _, _, cx| this.start_compare(cx))),
                 )
                 .child(
                     ui::primary_button_enabled(
-                        "sc-next", "下一步", dark, true, cx,
+                        "sc-next", t!("sc.next"), dark, true, cx,
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.next_to_deploy(cx))),
                 );
@@ -2404,7 +2437,7 @@ impl StructureCompare {
         };
         let (src_name, src_place) = (result.src_name.clone(), result.src_place.clone());
         let (dst_name, dst_place) = (result.dst_name.clone(), result.dst_place.clone());
-        let tab = |ix: u8, label: &'static str| {
+        let tab = |ix: u8, label: String| {
             let active = self.deploy_tab == ix;
             div()
                 .id(format!("sc-deploy-tab-{ix}"))
@@ -2434,8 +2467,8 @@ impl StructureCompare {
             .border_b(px(1.))
             .border_color(line)
             .bg(to_hsla(p.tab_face))
-            .child(tab(0, "部署脚本"))
-            .child(tab(1, "消息日志"));
+            .child(tab(0, t!("sc.tab_script")))
+            .child(tab(1, t!("sc.tab_log")));
         let summary = h_flex()
             .flex_none()
             .w_full()
@@ -2506,7 +2539,7 @@ impl StructureCompare {
                     .text_color(accent)
                     .on_click(cx.listener(|this, _, _, cx| this.copy_deploy_script(cx)))
                     .child(zed_icons::ic(ZedIcon::Copy, 12., accent))
-                    .child(if copied { "已复制" } else { "复制脚本" }),
+                    .child(if copied { t!("sc.copied") } else { t!("sc.copy_script") }),
             );
         let busy = self.deploying;
         let stmts = self.deploy_statements();
@@ -2527,12 +2560,12 @@ impl StructureCompare {
         };
         // 执行完右端换成「关闭」：开始按钮此时没有意义，参考客户端也是关窗收尾
         let tail = if !busy && !self.deploy_log.is_empty() {
-            ui::secondary_button("sc-close", "关闭")
+            ui::secondary_button("sc-close", t!("common.close"))
                 .on_click(cx.listener(|_, _, window, _| window.remove_window()))
         } else {
             ui::primary_button_enabled(
                 "sc-start",
-                if busy { "执行中…" } else { "开始" },
+                if busy { t!("sc.executing") } else { t!("sc.start") },
                 dark,
                 !busy && !stmts.is_empty(),
                 cx,
@@ -2541,11 +2574,11 @@ impl StructureCompare {
         };
         let footer = ui::footer_bar(dark)
             .child(
-                ui::secondary_button("sc-save-profile", "保存配置文件")
+                ui::secondary_button("sc-save-profile", t!("sc.save_profile"))
                     .on_click(cx.listener(|this, _, window, cx| this.save_profile(window, cx))),
             )
             .child(
-                ui::secondary_button("sc-load-profile", "加载配置文件")
+                ui::secondary_button("sc-load-profile", t!("sc.load_profile"))
                     .on_click(cx.listener(|this, _, window, cx| this.load_profile(window, cx))),
             )
             .child(
@@ -2558,11 +2591,11 @@ impl StructureCompare {
                     .child(status.0),
             )
             .child(
-                ui::secondary_button("sc-deploy-back", "上一步")
+                ui::secondary_button("sc-deploy-back", t!("sc.prev"))
                     .on_click(cx.listener(|this, _, _, cx| this.back_to_compare(cx))),
             )
             .child(
-                ui::secondary_button("sc-rerun", "重新比较")
+                ui::secondary_button("sc-rerun", t!("sc.recompare"))
                     .on_click(cx.listener(|this, _, _, cx| this.start_compare(cx))),
             )
             .child(tail);
@@ -2602,7 +2635,7 @@ impl StructureCompare {
                     div()
                         .text_size(px(11.5))
                         .text_color(muted)
-                        .child("没有勾选要部署的对象：回到比较页勾选后再来。"),
+                        .child(L!("没有勾选要部署的对象：回到比较页勾选后再来。")),
                 )
                 .into_any_element();
         }
@@ -2792,15 +2825,15 @@ impl StructureCompare {
                         continue;
                     }
                     let title = match status {
-                        DiffStatus::Changed => "要修改的对象",
-                        DiffStatus::New => "要创建的对象",
-                        DiffStatus::Removed => "要删除的对象",
-                        DiffStatus::Same => "无操作",
+                        DiffStatus::Changed => t!("sc.op_change"),
+                        DiffStatus::New => t!("sc.op_create"),
+                        DiffStatus::Removed => t!("sc.op_drop"),
+                        DiffStatus::Same => t!("sc.op_none"),
                     };
                     let icon = op_icon(status);
                     out.push(self.group_block(
                         &format!("op-{}", status.ix()),
-                        title,
+                        &title,
                         icon,
                         status.color(self.dark),
                         &group,
@@ -2809,7 +2842,7 @@ impl StructureCompare {
                 }
             }
             GroupMode::Category => {
-                for cat in [CAT_TABLE, CAT_VIEW, CAT_MATVIEW, CAT_FUNC, CAT_PROC] {
+                for cat in [CAT_TABLE, CAT_VIEW, CAT_MATVIEW, CAT_FUNC, CAT_PROC, CAT_TRIGGER] {
                     let group: Vec<usize> = indices
                         .iter()
                         .copied()
@@ -2820,7 +2853,7 @@ impl StructureCompare {
                     }
                     out.push(self.group_block(
                         &format!("cat-{cat}"),
-                        cat_title(cat),
+                        &cat_ui(cat),
                         cat_icon(cat),
                         fg,
                         &group,
@@ -3161,7 +3194,7 @@ impl StructureCompare {
         let line = to_hsla(p.dialog_line);
         let accent = to_hsla(p.accent);
         let page = self.page;
-        let tab = |ix: u8, label: &'static str| {
+        let tab = |ix: u8, label: String| {
             let active = page == ix;
             div()
                 .id(format!("sc-tab-{ix}"))
@@ -3201,8 +3234,8 @@ impl StructureCompare {
             .border_t(px(1.))
             .border_color(line)
             .bg(to_hsla(p.tab_face))
-            .child(tab(0, "DDL 比较"))
-            .child(tab(1, "部署脚本"))
+            .child(tab(0, t!("sc.tab_ddl")))
+            .child(tab(1, t!("sc.tab_script")))
             .child(div().flex_1())
             .child(
                 div()
@@ -3397,7 +3430,7 @@ impl Render for StructureCompare {
             .size_full()
             .bg(to_hsla(p.chrome))
             .text_color(fg)
-            .child(ui::dialog_title("结构同步", None, self.dark))
+            .child(ui::dialog_title(t!("sc.title"), None, self.dark))
             .child(
                 ui::dialog_surface(self.dark)
                     // 内容面默认是块级 div，子页面的 flex_1 不会生效，先声明成竖向 flex
@@ -3445,7 +3478,9 @@ fn col_def(kind: DbKind, c: &crate::DesignCol) -> String {
         // MariaDB 的 json 别名自带二进制排序，再写 COLLATE 会被拒
         && !(kind.is_mysql_flavor() && c.ty.trim().eq_ignore_ascii_case("json"))
     {
-        seg.push_str(&format!(" COLLATE {}", q(c.collation.trim())));
+        // SQL Server 排序规则名是裸标识符，带 [] 或引号都会报语法错。
+        let rendered = if kind == DbKind::SqlServer { c.collation.trim().to_string() } else { q(c.collation.trim()) };
+        seg.push_str(&format!(" COLLATE {rendered}"));
     }
     if c.not_null {
         seg.push_str(" NOT NULL");
@@ -3474,11 +3509,12 @@ fn col_def(kind: DbKind, c: &crate::DesignCol) -> String {
     seg
 }
 
-fn create_script(kind: DbKind, schema: &str, table: &str, meta: &crate::DesignMeta) -> String {
+/// 按目标方言从 `DesignMeta` 拼完整建表脚本（含 PG/Oracle 默认值补写、SQL Server/Oracle
+/// 注释扩展属性、索引）。结构同步的「新建表」与数据传输的「自动建目标表」共用同一份口径。
+pub(crate) fn create_script(kind: DbKind, schema: &str, table: &str, meta: &crate::DesignMeta) -> String {
     if kind == DbKind::SQLite {
         return sqlite_create_script(table, meta, true);
     }
-    let is_mysql = kind.is_mysql_flavor();
     let mut sql = crate::design_create_sql_at(
         kind,
         schema,
@@ -3493,9 +3529,10 @@ fn create_script(kind: DbKind, schema: &str, table: &str, meta: &crate::DesignMe
         &[],
         &[],
     );
-    // 设计器的建表拼装器只把默认值写进 MySQL 的行内定义；PG / SQLite
-    // 的默认值是独立 ALTER，补在 CREATE 之后才不会丢。
-    if !is_mysql {
+    // 设计器的建表拼装器只把 MySQL / SQL Server / Oracle 的默认值写进行内定义；PG 的
+    // 默认值是独立 ALTER（`ALTER COLUMN … SET DEFAULT`，这是 PG 专有语法，SQL Server /
+    // Oracle 用了会报语法错，且它们的默认值已行内带上了，这里只需处理 PG）。
+    if kind == DbKind::PostgreSql {
         let qual = crate::design_qualify(kind, schema, table);
         for c in &meta.cols {
             if c.default.trim().is_empty() {
@@ -3566,6 +3603,13 @@ fn sqlite_create_script(table: &str, meta: &crate::DesignMeta, with_indexes: boo
 }
 
 fn view_create(kind: DbKind, schema: &str, name: &str, cat: u8, body: &str) -> String {
+    let b = body.trim();
+    // Oracle 的视图正文来自 DBMS_METADATA.GET_DDL，本身就是完整 CREATE 语句：
+    // 直接规范化结尾（去掉独立一行 `/`、补分号），不再二次包 CREATE VIEW。
+    if b.get(..6).is_some_and(|h| h.eq_ignore_ascii_case("create")) {
+        let cleaned = b.trim_end().trim_end_matches('/').trim_end();
+        return ensure_semi(cleaned);
+    }
     let qual = crate::design_qualify(kind, schema, name);
     let head = if kind == DbKind::PostgreSql && cat == 2 {
         "CREATE MATERIALIZED VIEW"
@@ -3585,10 +3629,14 @@ fn view_create(kind: DbKind, schema: &str, name: &str, cat: u8, body: &str) -> S
 
 fn view_drop(kind: DbKind, schema: &str, name: &str, cat: u8, commented: bool) -> String {
     let qual = crate::design_qualify(kind, schema, name);
+    // Oracle 没有 `DROP ... IF EXISTS`，一律裸 DROP；PG / SQL Server / MySQL 支持 IF EXISTS。
+    let exists = if kind == DbKind::Oracle { "" } else { "IF EXISTS " };
     let stmt = if kind == DbKind::PostgreSql && cat == 2 {
-        format!("DROP MATERIALIZED VIEW IF EXISTS {qual};")
+        format!("DROP MATERIALIZED VIEW {exists}{qual};")
+    } else if kind == DbKind::Oracle && cat == 2 {
+        format!("DROP MATERIALIZED VIEW {qual};")
     } else {
-        format!("DROP VIEW IF EXISTS {qual};")
+        format!("DROP VIEW {exists}{qual};")
     };
     if commented {
         format!("-- {stmt}")
@@ -3774,7 +3822,7 @@ fn table_diff(
                     d.mid
                         .push(alter(&format!("MODIFY COLUMN {}", col_def(kind, c))));
                 } else {
-                    match crate::design_col_alter(kind, &qual, c, b) {
+                    match crate::design_col_alter(kind, &qual, "ALTER TABLE", c, b) {
                         Ok(stmts) => d.mid.extend(stmts),
                         Err(e) => d.notes.push(e),
                     }
@@ -5152,6 +5200,33 @@ fn load_views(
             "SELECT name, COALESCE(sql, '') FROM {}.sqlite_master WHERE type = 'view'",
             crate::sqlite_ident(&side.db)
         ),
+        // SQL Server：information_schema.views 的 VIEW_DEFINITION 带 CREATE VIEW 头，
+        // 取回后按视图统一剥头（见下 strip）；物化视图不存在，cat==MATVIEW 直接空。
+        DbKind::SqlServer if cat != CAT_MATVIEW => format!(
+            "SELECT TABLE_NAME, COALESCE(VIEW_DEFINITION, '') \
+             FROM information_schema.views WHERE TABLE_SCHEMA = '{}'",
+            sql_lit(if side.schema.trim().is_empty() { "dbo" } else { &side.schema })
+        ),
+        // Oracle：ALL_VIEWS.TEXT / ALL_MVIEWS.QUERY 是 LONG，纯 Rust 驱动读不了；
+        // 走 DBMS_METADATA.GET_DDL 拿 CLOB 形态的完整 CREATE 语句（view_create 识别
+        // CREATE 开头即原样使用，不再二次包 CREATE VIEW）。
+        DbKind::Oracle => {
+            let owner = if side.schema.trim().is_empty() {
+                "USER".to_string()
+            } else {
+                format!("UPPER('{}')", sql_lit(&side.schema))
+            };
+            let (dict, obj) = if cat == CAT_MATVIEW {
+                ("ALL_MVIEWS", "MATERIALIZED VIEW")
+            } else {
+                ("ALL_VIEWS", "VIEW")
+            };
+            let name_col = if cat == CAT_MATVIEW { "mview_name" } else { "view_name" };
+            format!(
+                "SELECT {name_col}, DBMS_METADATA.GET_DDL('{obj}', {name_col}, owner) \
+                 FROM {dict} WHERE owner = {owner}"
+            )
+        }
         _ => return Ok(HashMap::new()),
     };
     let mut out = HashMap::new();
@@ -5160,7 +5235,8 @@ fn load_views(
             continue;
         };
         let mut body = row.get(1).cloned().unwrap_or_default();
-        if kind == DbKind::SQLite {
+        // SQLite 与 SQL Server 的定义都带 CREATE VIEW 头，统一剥成 AS 之后的正文
+        if matches!(kind, DbKind::SQLite | DbKind::SqlServer) {
             body = crate::strip_create_view(&body);
         }
         out.insert(name.clone(), body.trim().to_string());
@@ -5211,6 +5287,62 @@ fn load_routines(
                 &mut out.funcs
             };
             bucket.entry(name.clone()).or_default().push(def);
+        }
+    } else if kind == DbKind::SqlServer {
+        // SQL Server 的 information_schema.routines.ROUTINE_DEFINITION 就是完整 CREATE 语句，
+        // 一次查询取回，不用像 MySQL 那样逐个 SHOW CREATE。
+        let sql = format!(
+            "SELECT ROUTINE_NAME, ROUTINE_TYPE, COALESCE(ROUTINE_DEFINITION, '') \
+             FROM information_schema.routines WHERE ROUTINE_SCHEMA = '{}' \
+             ORDER BY ROUTINE_NAME",
+            sql_lit(if side.schema.trim().is_empty() { "dbo" } else { &side.schema })
+        );
+        for row in meta_rows_wide(tg, &sql)? {
+            let (Some(name), Some(ty)) = (row.first(), row.get(1)) else {
+                continue;
+            };
+            let cat = match ty.to_ascii_uppercase().as_str() {
+                "PROCEDURE" => CAT_PROC,
+                "FUNCTION" => CAT_FUNC,
+                _ => continue,
+            };
+            if !opts.get(cat) {
+                continue;
+            }
+            let def = row.get(2).cloned().unwrap_or_default().trim().to_string();
+            let bucket = if cat == CAT_PROC { &mut out.procs } else { &mut out.funcs };
+            bucket.entry(name.clone()).or_default().push(def);
+        }
+    } else if kind == DbKind::Oracle {
+        // Oracle 的例程正文在 ALL_SOURCE 里按行存（可能上千行），按 (name,type) 聚合。
+        let owner = if side.schema.trim().is_empty() {
+            "USER".to_string()
+        } else {
+            format!("UPPER('{}')", sql_lit(&side.schema))
+        };
+        let sql = format!(
+            "SELECT name, type, line, text FROM ALL_SOURCE \
+             WHERE owner = {owner} AND type IN ('PROCEDURE','FUNCTION') \
+             ORDER BY name, type, line"
+        );
+        // (name, type) → 累计文本
+        let mut acc: std::collections::BTreeMap<(String, String), String> =
+            Default::default();
+        for row in meta_rows_wide(tg, &sql)? {
+            let (Some(name), Some(ty)) = (row.first(), row.get(1)) else {
+                continue;
+            };
+            let text = row.get(3).cloned().unwrap_or_default();
+            acc.entry((name.clone(), ty.clone())).and_modify(|s| s.push_str(&text)).or_insert_with(|| text.clone());
+        }
+        for ((name, ty), text) in acc {
+            let cat = if ty.eq_ignore_ascii_case("PROCEDURE") { CAT_PROC } else { CAT_FUNC };
+            if !opts.get(cat) {
+                continue;
+            }
+            let def = text.trim().to_string();
+            let bucket = if cat == CAT_PROC { &mut out.procs } else { &mut out.funcs };
+            bucket.entry(name).or_default().push(def);
         }
     } else {
         let sql = format!(
@@ -5294,6 +5426,25 @@ fn pg_qualifier_swap(def: &str, from: &str, to: &str) -> String {
         .replace(&format!("{from}."), &format!("{to}."))
 }
 
+/// 例程能否原地替换（有 CREATE OR REPLACE 语义，改定义不必先 DROP）。
+/// PG / Oracle 支持；MySQL / MariaDB / SQL Server 需要先 DROP 再 CREATE。
+fn routine_replaces(kind: DbKind) -> bool {
+    matches!(kind, DbKind::PostgreSql | DbKind::Oracle)
+}
+
+/// Oracle 的 ALL_SOURCE 从 `PROCEDURE/FUNCTION ...` 起存（丢了 `CREATE OR REPLACE` 头），
+/// 重新拼回可执行语句。PG / MySQL / SQL Server 的定义本身已带 CREATE 头，原样返回。
+fn ensure_oracle_replace(kind: DbKind, def: &str) -> String {
+    if kind != DbKind::Oracle {
+        return def.to_string();
+    }
+    let t = def.trim();
+    if t.get(..6).is_some_and(|h| h.eq_ignore_ascii_case("create")) {
+        return t.to_string();
+    }
+    format!("CREATE OR REPLACE {t}")
+}
+
 /// 例程定义改写到目标端并拼接：比较与增量脚本共用同一份文本。
 fn routine_retarget(
     kind: DbKind,
@@ -5309,7 +5460,7 @@ fn routine_retarget(
             DbKind::MySql | DbKind::MariaDb => mysql_view_body(d, src_db, dst_db),
             _ => d.clone(),
         })
-        .map(|d| ensure_semi(&d))
+        .map(|d| ensure_semi(&ensure_oracle_replace(kind, &d)))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -5336,6 +5487,13 @@ fn routine_drop(
     };
     let qual = match kind {
         DbKind::PostgreSql => crate::design_qualify(kind, schema, name),
+        // SQL Server：带架构限定；DROP ... IF EXISTS 是 2016+ 语法，为兼容旧版用裸 DROP
+        DbKind::SqlServer => {
+            let sch = if schema.trim().is_empty() { "dbo" } else { schema.trim() };
+            format!("{}.{}", crate::design_quote(kind, sch), crate::design_quote(kind, name))
+        }
+        // Oracle：owner 即 schema，裸名 DROP（在当前用户 schema 内执行）
+        DbKind::Oracle => crate::design_quote(kind, name),
         DbKind::MySql | DbKind::MariaDb if !db.trim().is_empty() => format!(
             "{}.{}",
             crate::design_quote(kind, db),
@@ -5343,7 +5501,198 @@ fn routine_drop(
         ),
         _ => crate::design_quote(kind, name),
     };
-    let stmt = format!("DROP {kw} IF EXISTS {qual};");
+    let stmt = match kind {
+        DbKind::SqlServer | DbKind::Oracle => format!("DROP {kw} {qual};"),
+        _ => format!("DROP {kw} IF EXISTS {qual};"),
+    };
+    if commented {
+        format!("-- {stmt}")
+    } else {
+        stmt
+    }
+}
+
+/// 触发器定义正文与所挂表名（PG 的 `DROP TRIGGER` 需要带表名，触发器名按表隔离）。
+#[derive(Clone)]
+struct TriggerDef {
+    table: String,
+    def: String,
+}
+
+/// 整批取回本端所有触发器的名字与完整 CREATE 语句：PG 一条
+/// `pg_get_triggerdef` 查询全取；MySQL 只有 `SHOW CREATE TRIGGER` 能给出
+/// 带 DEFINER / 事件体 的完整语句，按名字逐个取；SQLite 读 `sqlite_master.sql`。
+fn load_triggers(tg: &Target, kind: DbKind, side: &SideSpec) -> Result<HashMap<String, TriggerDef>, String> {
+    let mut out = HashMap::new();
+    match kind {
+        DbKind::PostgreSql => {
+            let sql = format!(
+                "SELECT t.tgname, tb.relname, COALESCE(pg_get_triggerdef(t.oid), '') \
+                 FROM pg_trigger t \
+                 JOIN pg_class tb ON tb.oid = t.tgrelid \
+                 JOIN pg_namespace n ON n.oid = tb.relnamespace \
+                 WHERE NOT t.tgisinternal AND n.nspname = '{}' \
+                 ORDER BY t.tgname",
+                sql_lit(&side.schema)
+            );
+            for row in meta_rows_wide(tg, &sql)? {
+                let (Some(name), Some(table)) = (row.first(), row.get(1)) else {
+                    continue;
+                };
+                let def = row.get(2).cloned().unwrap_or_default().trim().to_string();
+                out.insert(name.clone(), TriggerDef { table: table.clone(), def });
+            }
+        }
+        DbKind::MySql | DbKind::MariaDb => {
+            let sql = format!(
+                "SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE FROM information_schema.TRIGGERS \
+                 WHERE TRIGGER_SCHEMA = '{}' ORDER BY TRIGGER_NAME",
+                sql_lit(&side.db)
+            );
+            for row in crate::meta_rows(tg, &sql)? {
+                let Some(name) = row.first().cloned() else { continue };
+                let table = row.get(1).cloned().unwrap_or_default();
+                let def = mysql_trigger_ddl(tg, &side.db, &name);
+                out.insert(name, TriggerDef { table, def });
+            }
+        }
+        DbKind::SQLite => {
+            let sql = format!(
+                "SELECT name, COALESCE(sql, ''), tbl_name FROM {}.sqlite_master WHERE type = 'trigger'",
+                crate::sqlite_ident(&side.db)
+            );
+            for row in meta_rows_wide(tg, &sql)? {
+                let Some(name) = row.first() else {
+                    continue;
+                };
+                let def = row.get(1).cloned().unwrap_or_default().trim().to_string();
+                let table = row.get(2).cloned().unwrap_or_default();
+                out.insert(name.clone(), TriggerDef { table, def });
+            }
+        }
+        // SQL Server：sys.triggers 给名字与父表，完整 CREATE 走 OBJECT_DEFINITION
+        DbKind::SqlServer => {
+            let sql = format!(
+                "SELECT tr.name, OBJECT_NAME(tr.parent_id), \
+                 COALESCE(OBJECT_DEFINITION(tr.object_id), '') \
+                 FROM sys.triggers tr \
+                 JOIN sys.tables tb ON tb.object_id = tr.parent_id \
+                 JOIN sys.schemas s ON s.schema_id = tb.schema_id \
+                 WHERE tr.is_disabled = 0 AND s.name = '{}' \
+                 ORDER BY tr.name",
+                sql_lit(if side.schema.trim().is_empty() { "dbo" } else { &side.schema })
+            );
+            for row in meta_rows_wide(tg, &sql)? {
+                let (Some(name), Some(table)) = (row.first(), row.get(1)) else {
+                    continue;
+                };
+                let def = row.get(2).cloned().unwrap_or_default().trim().to_string();
+                out.insert(name.clone(), TriggerDef { table: table.clone(), def });
+            }
+        }
+        // Oracle：ALL_TRIGGERS 给名字与表，完整 DDL 走 DBMS_METADATA.GET_DDL
+        DbKind::Oracle => {
+            let owner = if side.schema.trim().is_empty() {
+                "USER".to_string()
+            } else {
+                format!("UPPER('{}')", sql_lit(&side.schema))
+            };
+            let sql = format!(
+                "SELECT trigger_name, table_name, \
+                 DBMS_METADATA.GET_DDL('TRIGGER', trigger_name, owner) \
+                 FROM ALL_TRIGGERS WHERE owner = {owner} ORDER BY trigger_name"
+            );
+            for row in meta_rows_wide(tg, &sql)? {
+                let (Some(name), Some(table)) = (row.first(), row.get(1)) else {
+                    continue;
+                };
+                // GET_DDL 返回的正文结尾常带独立一行 `/`，去掉，脚本层会补分号
+                let def = row
+                    .get(2)
+                    .cloned()
+                    .unwrap_or_default()
+                    .trim()
+                    .trim_end_matches('/')
+                    .trim()
+                    .to_string();
+                out.insert(name.clone(), TriggerDef { table: table.clone(), def });
+            }
+        }
+        _ => {}
+    }
+    Ok(out)
+}
+
+/// MySQL 触发器完整 DDL：`SHOW CREATE TRIGGER` 的列序不固定，按内容挑以
+/// CREATE 开头的那列（同 `mysql_routine_ddl` 的取法）。
+fn mysql_trigger_ddl(tg: &Target, db: &str, name: &str) -> String {
+    let qual = format!(
+        "{}.{}",
+        crate::design_quote(DbKind::MySql, db),
+        crate::design_quote(DbKind::MySql, name)
+    );
+    crate::meta_rows(tg, &format!("SHOW CREATE TRIGGER {qual}"))
+        .ok()
+        .and_then(|rows| rows.into_iter().next())
+        .and_then(|row| {
+            row.into_iter().find(|v| {
+                v.trim_start()
+                    .get(..6)
+                    .is_some_and(|h| h.eq_ignore_ascii_case("create"))
+            })
+        })
+        .unwrap_or_default()
+}
+
+/// 触发器 CREATE 改写到目标端：PG 换模式限定、MySQL 换库名限定，SQLite 原样。
+fn trigger_retarget(
+    kind: DbKind,
+    def: &str,
+    src_schema: &str,
+    dst_schema: &str,
+    src_db: &str,
+    dst_db: &str,
+) -> String {
+    let d = match kind {
+        DbKind::PostgreSql => pg_qualifier_swap(def, src_schema, dst_schema),
+        DbKind::MySql | DbKind::MariaDb => mysql_view_body(def, src_db, dst_db),
+        _ => def.to_string(),
+    };
+    ensure_semi(&d)
+}
+
+/// 触发器 DROP：PG 的触发器名按表隔离，需带所挂表名（按目标模式限定）；
+/// MySQL / MariaDB 带库名限定；SQL Server 带架构限定；Oracle / SQLite 只按名。
+/// SQL Server / Oracle 没有 `DROP ... IF EXISTS`，一律裸 DROP（改定义时目标端已存在）。
+fn trigger_drop(
+    kind: DbKind,
+    schema: &str,
+    db: &str,
+    table: &str,
+    name: &str,
+    commented: bool,
+) -> String {
+    let stmt = match kind {
+        DbKind::PostgreSql => {
+            let tab = crate::design_qualify(kind, schema, table);
+            format!("DROP TRIGGER IF EXISTS {} ON {};", crate::design_quote(kind, name), tab)
+        }
+        DbKind::MySql | DbKind::MariaDb if !db.trim().is_empty() => format!(
+            "DROP TRIGGER IF EXISTS {}.{};",
+            crate::design_quote(kind, db),
+            crate::design_quote(kind, name)
+        ),
+        DbKind::SqlServer => {
+            let sch = if schema.trim().is_empty() { "dbo" } else { schema.trim() };
+            format!(
+                "DROP TRIGGER {}.{};",
+                crate::design_quote(kind, sch),
+                crate::design_quote(kind, name)
+            )
+        }
+        DbKind::Oracle => format!("DROP TRIGGER {};", crate::design_quote(kind, name)),
+        _ => format!("DROP TRIGGER IF EXISTS {};", crate::design_quote(kind, name)),
+    };
     if commented {
         format!("-- {stmt}")
     } else {
@@ -5389,6 +5738,25 @@ fn compare_objects(
         if cats.contains(&cat) {
             dst_lists[cat as usize] = sorted_keys(listing);
         }
+    }
+    // 触发器：名字与完整 CREATE 定义一起整批取回，清单同例程按名字填
+    let src_triggers = if cats.contains(&CAT_TRIGGER) {
+        load_triggers(&src_tg, kind, src)?
+    } else {
+        HashMap::new()
+    };
+    let dst_triggers = if cats.contains(&CAT_TRIGGER) {
+        load_triggers(&dst_tg, kind, dst)?
+    } else {
+        HashMap::new()
+    };
+    if cats.contains(&CAT_TRIGGER) {
+        let mut names: Vec<String> = src_triggers.keys().cloned().collect();
+        names.sort();
+        src_lists[CAT_TRIGGER as usize] = names;
+        let mut names: Vec<String> = dst_triggers.keys().cloned().collect();
+        names.sort();
+        dst_lists[CAT_TRIGGER as usize] = names;
     }
     // 表结构 / 视图定义整批读回：不再每张表、每个视图各来回一次
     let src_tables = if cats.contains(&CAT_TABLE) {
@@ -5447,7 +5815,7 @@ fn compare_objects(
             }
             let in_src = src_names.contains(&name);
             let in_dst = dst_names.contains(&name);
-            if cat >= CAT_FUNC {
+            if cat == CAT_FUNC || cat == CAT_PROC {
                 // 函数 / 存储过程：整段定义比较；PG 的定义里带模式名，
                 // 比之前先把源端模式换成目标端，否则跨模式比较恒判不同
                 let (src_map, dst_map) = if cat == CAT_PROC {
@@ -5532,8 +5900,8 @@ fn compare_objects(
                                     items: Vec::new(),
                                 }
                             } else {
-                                // PG 支持 CREATE OR REPLACE；MySQL 要先 DROP
-                                let script = if kind == DbKind::PostgreSql {
+                                // PG / Oracle 支持 CREATE OR REPLACE；MySQL / SQL Server 要先 DROP
+                                let script = if routine_replaces(kind) {
                                     src_in_dst
                                 } else {
                                     format!(
@@ -5542,6 +5910,101 @@ fn compare_objects(
                                         src_in_dst
                                     )
                                 };
+                                ObjDiff {
+                                    cat,
+                                    name: name.clone(),
+                                    status: DiffStatus::Changed,
+                                    detail: "定义不同".into(),
+                                    src_ddl,
+                                    dst_ddl,
+                                    script,
+                                    items: Vec::new(),
+                                }
+                            }
+                        }
+                    }
+                    (None, None) => continue,
+                };
+                record(&mut objects, &mut counts, progress, &mut done, total, obj);
+                continue;
+            }
+            if cat == CAT_TRIGGER {
+                // 触发器：按完整 CREATE 定义正文比对；有改动先 DROP 再 CREATE
+                let a = if in_src { src_triggers.get(&name) } else { None };
+                let b = if in_dst { dst_triggers.get(&name) } else { None };
+                let obj = match (a, b) {
+                    (Some(ta), None) => {
+                        if ta.def.trim().is_empty() {
+                            warnings.push(format!("{name} 读不到源端触发器定义（可能缺权限）"));
+                            failed_obj(cat, &name, "读不到定义（可能缺权限）")
+                        } else {
+                            ObjDiff {
+                                cat,
+                                name: name.clone(),
+                                status: DiffStatus::New,
+                                detail: "源端有、目标端没有".into(),
+                                src_ddl: ensure_semi(&ta.def),
+                                dst_ddl: String::new(),
+                                script: trigger_retarget(
+                                    kind,
+                                    &ta.def,
+                                    &src.schema,
+                                    &dst.schema,
+                                    &src.db,
+                                    &dst.db,
+                                ),
+                                items: Vec::new(),
+                            }
+                        }
+                    }
+                    (None, Some(tb)) => ObjDiff {
+                        cat,
+                        name: name.clone(),
+                        status: DiffStatus::Removed,
+                        detail: "目标端多出、源端没有".into(),
+                        src_ddl: String::new(),
+                        dst_ddl: ensure_semi(&tb.def),
+                        script: format!(
+                            "-- 目标端多出的触发器；确认不再需要后取消下面一行的注释\n{}",
+                            trigger_drop(kind, &dst.schema, &dst.db, &tb.table, &name, true)
+                        ),
+                        items: Vec::new(),
+                    },
+                    (Some(ta), Some(tb)) => {
+                        if ta.def.trim().is_empty() || tb.def.trim().is_empty() {
+                            warnings.push(format!("{name} 有一端读不到触发器定义（可能缺权限）"));
+                            failed_obj(cat, &name, "读不到定义（可能缺权限）")
+                        } else {
+                            let src_in_dst = trigger_retarget(
+                                kind,
+                                &ta.def,
+                                &src.schema,
+                                &dst.schema,
+                                &src.db,
+                                &dst.db,
+                            );
+                            let src_ddl = ensure_semi(&ta.def);
+                            let dst_ddl = ensure_semi(&tb.def);
+                            // 两侧都过 ensure_semi 再比，否则源端补的分号 vs 目标端原文
+                            // 会让完全相同的触发器误判「修改」（自比尤其明显）。
+                            if norm_sql(&src_in_dst) == norm_sql(&dst_ddl) {
+                                ObjDiff {
+                                    cat,
+                                    name: name.clone(),
+                                    status: DiffStatus::Same,
+                                    detail: "定义一致".into(),
+                                    src_ddl,
+                                    dst_ddl,
+                                    script: String::new(),
+                                    items: Vec::new(),
+                                }
+                            } else {
+                                // 触发器五家都没有可靠的 CREATE OR REPLACE，一律先 DROP 再建
+                                let script = format!(
+                                    "{}\n{}",
+                                    trigger_drop(kind, &dst.schema, &dst.db, &tb.table, &name, false),
+                                    src_in_dst
+                                );
                                 ObjDiff {
                                     cat,
                                     name: name.clone(),
@@ -5833,7 +6296,7 @@ fn compare_objects(
     script.push_str("-- 说明: 把目标端调整为源端结构，供人工复核；daro 不会自动执行。\n");
     let scope: Vec<&str> = cats.iter().map(|c| cat_title(*c)).collect();
     script.push_str(&format!(
-        "-- 范围: {}；触发器、数据不参与比较。\n",
+        "-- 范围: {}；数据不参与比较。\n",
         scope.join(" / ")
     ));
     script.push_str("-- 注意: 目标端多出的对象只给注释掉的 DROP，确认后再取消注释。\n");
@@ -5879,7 +6342,7 @@ fn compare_objects(
 
 /// 目录里的对象清单（表 / 视图 / 实体化视图）；例程由 [load_routines] 填。
 fn list_cats(side: &SideSpec, cats: &[u8]) -> Result<Vec<Vec<String>>, String> {
-    let mut out: Vec<Vec<String>> = vec![Vec::new(); 5];
+    let mut out: Vec<Vec<String>> = vec![Vec::new(); 6];
     for &cat in cats {
         if cat > CAT_MATVIEW {
             continue;
@@ -5899,7 +6362,21 @@ fn cat_title(cat: u8) -> &'static str {
         CAT_MATVIEW => "实体化视图",
         CAT_FUNC => "函数",
         CAT_PROC => "存储过程",
+        CAT_TRIGGER => "触发器",
         _ => "表",
+    }
+}
+
+/// 界面上显示的类目名（走 i18n）。`cat_title` 仍是 SQL 脚本注释里用的固定中文，
+/// 两者分开：部署脚本不该随界面语言变。
+fn cat_ui(cat: u8) -> String {
+    match cat {
+        CAT_VIEW => t!("sc.cat.view"),
+        CAT_MATVIEW => t!("sc.cat.matview"),
+        CAT_FUNC => t!("sc.cat.func"),
+        CAT_PROC => t!("sc.cat.proc"),
+        CAT_TRIGGER => t!("sc.cat.trigger"),
+        _ => t!("sc.cat.table"),
     }
 }
 
@@ -5908,6 +6385,7 @@ fn cat_icon(cat: u8) -> ZedIcon {
         CAT_VIEW => ZedIcon::Eye,
         CAT_MATVIEW => ZedIcon::Layers,
         CAT_FUNC | CAT_PROC => ZedIcon::Code,
+        CAT_TRIGGER => ZedIcon::BoltOutlined,
         _ => ZedIcon::Table,
     }
 }
@@ -5943,8 +6421,8 @@ mod tests {
     // glob 进来会把 `#[test]` 换成它，展开直接撞递归上限。
     use super::{
         CAT_FUNC, CAT_PROC, CAT_VIEW, CompareOptions, create_script, failure_snippet, fmt_elapsed,
-        routine_drop, routine_retarget, routine_text, same_table, table_script, view_create,
-        view_drop,
+        routine_drop, routine_replaces, routine_retarget, routine_text, same_table, table_script,
+        trigger_drop, trigger_retarget, view_create, view_drop,
     };
     use crate::mock::DbKind;
     use crate::{DesignCol, DesignIndex, DesignMeta, DesignPair};
@@ -6171,20 +6649,213 @@ mod tests {
     }
 
     #[test]
+    fn trigger_drop_dialects_and_comment_flag() {
+        // PG：触发器名按表隔离，DROP 必须带所挂表名（目标模式限定）
+        let pg = trigger_drop(DbKind::PostgreSql, "dst", "", "orders", "trg", false);
+        assert!(pg.starts_with("DROP TRIGGER IF EXISTS \"trg\" ON "), "{pg}");
+        assert!(pg.contains("\"dst\".\"orders\""), "{pg}");
+        // PG 目标端多出：整行注释掉，部署时会跳过
+        let pg_off = trigger_drop(DbKind::PostgreSql, "dst", "", "orders", "trg", true);
+        assert!(pg_off.starts_with("-- DROP TRIGGER"), "{pg_off}");
+        // MySQL：库名限定，不带表名
+        let my = trigger_drop(DbKind::MySql, "", "shop", "orders", "trg", false);
+        assert_eq!(my, "DROP TRIGGER IF EXISTS `shop`.`trg`;", "{my}");
+        // SQLite：只按名
+        let lite = trigger_drop(DbKind::SQLite, "", "", "orders", "trg", false);
+        assert_eq!(lite, "DROP TRIGGER IF EXISTS \"trg\";", "{lite}");
+    }
+
+    #[test]
+    fn trigger_retarget_rewrites_pg_schema_and_mysql_db() {
+        // PG 定义里的源模式名要换成目标模式，否则跨模式比较恒判不同
+        let pg = trigger_retarget(
+            DbKind::PostgreSql,
+            "CREATE TRIGGER trg BEFORE INSERT ON \"src\".orders FOR EACH ROW EXECUTE FUNCTION f()",
+            "src",
+            "dst",
+            "",
+            "",
+        );
+        assert!(pg.contains("\"dst\".orders"), "{pg}");
+        assert!(!pg.contains("\"src\"."), "{pg}");
+        assert!(pg.ends_with(';'), "补上分号：{pg}");
+        // SQLite 定义原样，只补分号
+        let lite = trigger_retarget(DbKind::SQLite, "CREATE TRIGGER t BEGIN SELECT 1; END", "", "", "", "");
+        assert!(lite.starts_with("CREATE TRIGGER t BEGIN"), "{lite}");
+        assert!(lite.ends_with(';'), "{lite}");
+    }
+
+    #[test]
+    fn sqlserver_build_meta_maps_columns_constraints_and_indexes() {
+        // 行契约见 read_sqlserver_design 的 SELECT：[名,类型,长度,小数,可空Y/N,标识0/1,默认,排序,注释]
+        let cols = vec![
+            vec![
+                "id".into(),
+                "int".into(),
+                "".into(),
+                "".into(),
+                "N".into(),
+                "1".into(),
+                "".into(),
+                "".into(),
+                "".into(),
+            ],
+            vec![
+                "code".into(),
+                "nvarchar".into(),
+                "50".into(),
+                "".into(),
+                "Y".into(),
+                "0".into(),
+                "(N'x')".into(),
+                "SQL_Latin1_General_CP1_CI_AS".into(),
+                "编码".into(),
+            ],
+        ];
+        let pk = vec!["id".to_string()];
+        let uq = vec![vec!["UQ_code".into(), "".into(), "code".into()]];
+        let idx = vec![vec!["IX_code".into(), "1".into(), "code".into()]];
+        let fk = vec![vec![
+            "FK_x".into(),
+            "code".into(),
+            "dbo".into(),
+            "ref_t".into(),
+            "rc".into(),
+            "CASCADE".into(),
+            "NO_ACTION".into(),
+        ]];
+        let chk = vec![vec!["CK_pos".into(), "([code] > 0)".into()]];
+        let m = crate::mssql_build_meta(cols, pk, uq, idx, fk, chk, "订单表".into());
+        assert_eq!(m.cols.len(), 2);
+        assert!(m.cols[0].pk && m.cols[0].auto_inc, "id 是标识主键");
+        assert_eq!(m.cols[1].default, "N'x'", "OBJECT_DEFINITION 外层括号剥掉");
+        assert_eq!(m.cols[1].comment, "编码");
+        assert_eq!(m.uniques.len(), 1);
+        assert_eq!(m.uniques[0].name, "UQ_code");
+        assert_eq!(m.uniques[0].value, "code");
+        // IX_code 与 UQ_code 不同名 → 作为唯一索引保留
+        assert_eq!(m.indexes.len(), 1);
+        assert!(m.indexes[0].unique);
+        assert_eq!(m.fks.len(), 1);
+        assert_eq!(m.fks[0].ref_table, "ref_t");
+        assert_eq!(m.fks[0].on_delete, "CASCADE");
+        assert_eq!(m.checks.len(), 1);
+        assert_eq!(m.checks[0].value, "[code] > 0");
+        assert_eq!(m.options.comment, "订单表");
+    }
+
+    #[test]
+    fn oracle_build_meta_maps_types_and_skips_system_not_null_check() {
+        // 行契约见 read_oracle_design 的 SELECT：[名,类型,长度,小数,可空Y/N,注释,默认,标识]
+        let cols = vec![
+            vec![
+                "ID".into(),
+                "NUMBER".into(),
+                "10".into(),
+                "".into(),
+                "N".into(),
+                "主键".into(),
+                "\"DARO\".\"ISEQ$$_74367\".\nNEXTVAL".into(), // 标识列内部序列，应被清空
+                "YES".into(),
+            ],
+            vec![
+                "NAME".into(),
+                "VARCHAR2".into(),
+                "100".into(),
+                "".into(),
+                "Y".into(),
+                "".into(),
+                "'a  b'".into(),
+                "NO".into(),
+            ],
+        ];
+        let cons = vec![
+            vec!["PK_T".into(), "P".into(), "".into(), "".into(), "".into()],
+            vec!["UQ_NAME".into(), "U".into(), "".into(), "".into(), "".into()],
+            vec!["FK_D".into(), "R".into(), "".into(), "DEPTS".into(), "CASCADE".into()],
+            vec!["SYS_C0099".into(), "C".into(), "\"NAME\" IS NOT NULL".into(), "".into(), "".into()],
+            vec!["CK_AMT".into(), "C".into(), "(\"AMT\" > 0)".into(), "".into(), "".into()],
+        ];
+        let cons_cols = vec![
+            vec!["PK_T".into(), "ID".into(), "1".into(), "".into()],
+            vec!["UQ_NAME".into(), "NAME".into(), "1".into(), "".into()],
+            vec!["FK_D".into(), "DEPT_ID".into(), "1".into(), "ID".into()],
+            vec!["CK_AMT".into(), "AMT".into(), "1".into(), "".into()],
+        ];
+        let idx = vec![vec!["IX_NAME".into(), "NONUNIQUE".into(), "NAME".into()]];
+        let m = crate::oracle_build_meta(cols, cons, cons_cols, idx, "员工表".into());
+        assert_eq!(m.cols[0].ty, "NUMBER(10)");
+        assert_eq!(m.cols[1].ty, "VARCHAR2(100)");
+        assert!(m.cols[0].auto_inc, "IDENTITY_COLUMN=YES 还原标识");
+        assert!(m.cols[0].default.is_empty(), "标识列的内部序列 nextval 应清空");
+        // 默认值里的换行 / 连续空白压成单行
+        assert_eq!(m.cols[1].default, "'a b'");
+        assert!(m.cols[0].pk, "主键约束回写到列");
+        assert!(!m.cols[1].pk);
+        assert_eq!(m.uniques.len(), 1);
+        assert_eq!(m.uniques[0].value, "NAME");
+        assert_eq!(m.fks.len(), 1);
+        assert_eq!(m.fks[0].ref_table, "DEPTS");
+        assert_eq!(m.fks[0].columns, "DEPT_ID");
+        assert_eq!(m.fks[0].ref_columns, "ID");
+        assert_eq!(m.fks[0].on_delete, "CASCADE");
+        // 系统 NOT NULL 检查被跳过，只剩业务检查
+        assert_eq!(m.checks.len(), 1);
+        assert_eq!(m.checks[0].name, "CK_AMT");
+        assert_eq!(m.checks[0].value, "\"AMT\" > 0");
+        assert_eq!(m.indexes.len(), 1);
+        assert!(!m.indexes[0].unique);
+        assert_eq!(m.options.comment, "员工表");
+    }
+
+    #[test]
+    fn routine_and_view_script_dialects_for_sqlserver_and_oracle() {
+        // 原地替换：Oracle / PG 支持，SQL Server 需先 DROP
+        assert!(routine_replaces(DbKind::Oracle));
+        assert!(!routine_replaces(DbKind::SqlServer));
+        // Oracle 例程定义丢了 CREATE 头 → 拼回 CREATE OR REPLACE
+        let r = routine_retarget(
+            DbKind::Oracle,
+            &["PROCEDURE p AS BEGIN NULL; END;".to_string()],
+            "",
+            "",
+            "",
+            "",
+        );
+        assert!(r.starts_with("CREATE OR REPLACE PROCEDURE"), "{r}");
+        // SQL Server 例程 DROP 带架构限定、无 IF EXISTS
+        assert_eq!(
+            routine_drop(DbKind::SqlServer, "dbo", "", CAT_PROC, "p", false),
+            "DROP PROCEDURE [dbo].[p];"
+        );
+        // Oracle 例程 DROP 裸名
+        assert_eq!(routine_drop(DbKind::Oracle, "SCOTT", "", CAT_FUNC, "F", false), "DROP FUNCTION \"F\";");
+        // 视图 DROP：Oracle 无 IF EXISTS、SQL Server 有
+        assert_eq!(view_drop(DbKind::Oracle, "SCOTT", "V", 1, false), "DROP VIEW \"SCOTT\".\"V\";");
+        assert_eq!(view_drop(DbKind::SqlServer, "dbo", "v", 1, false), "DROP VIEW IF EXISTS [dbo].[v];");
+        // 触发器 DROP
+        assert_eq!(
+            trigger_drop(DbKind::SqlServer, "dbo", "", "t", "trg", false),
+            "DROP TRIGGER [dbo].[trg];"
+        );
+        assert_eq!(trigger_drop(DbKind::Oracle, "SCOTT", "", "t", "TRG", false), "DROP TRIGGER \"TRG\";");
+    }
+
+    #[test]
     fn compare_scope_follows_engine_and_checks() {
         let all = CompareOptions::default();
-        assert_eq!(all.cats(DbKind::PostgreSql), vec![0, 1, 2, 3, 4]);
+        assert_eq!(all.cats(DbKind::PostgreSql), vec![0, 1, 2, 3, 4, 5]);
         // MySQL 没有实体化视图
-        assert_eq!(all.cats(DbKind::MySql), vec![0, 1, 3, 4]);
-        // SQLite 没有实体化视图与例程，勾了也只会出表和视图
-        assert_eq!(all.cats(DbKind::SQLite), vec![0, 1]);
+        assert_eq!(all.cats(DbKind::MySql), vec![0, 1, 3, 4, 5]);
+        // SQLite 没有实体化视图与例程，但有触发器
+        assert_eq!(all.cats(DbKind::SQLite), vec![0, 1, 5]);
         let mut picked = all;
         picked.toggle(CAT_FUNC);
         picked.toggle(CAT_PROC);
-        assert_eq!(picked.cats(DbKind::PostgreSql), vec![0, 1, 2]);
+        assert_eq!(picked.cats(DbKind::PostgreSql), vec![0, 1, 2, 5]);
         picked.toggle(CAT_VIEW);
         assert!(!picked.get(CAT_VIEW));
-        assert_eq!(picked.cats(DbKind::MySql), vec![0]);
+        assert_eq!(picked.cats(DbKind::MySql), vec![0, 5]);
     }
 
     #[test]
@@ -6282,6 +6953,7 @@ mod tests {
             matviews: true,
             funcs: false,
             procs: false,
+            triggers: false,
         };
         let r = compare_objects(
             &side("sc-pg-src", "public"),
@@ -6502,5 +7174,232 @@ COMMENT ON CONSTRAINT \"uk\" ON \"public\".\"c\" IS 'y';";
         let fk = text.find("-- 外键约束").expect("外键段落存在");
         assert!(fk > parent, "外键段落必须排在所有建表之后：{text}");
         assert!(text[fk..].contains("ADD CONSTRAINT \"fk\" FOREIGN KEY"), "{text}");
+    }
+
+    /// 真 SQL Server 自比一轮：同库同模式跟自己比，验证 `read_sqlserver_design` /
+    /// 各 loader 在真目录上不报错、且结构判为一致。连不上自动跳过（无写操作、无副作用）。
+    /// 默认打 docker 的 `127.0.0.1,14330`，可用 `DARO_MSSQL_*` 环境变量覆盖。
+    #[test]
+    #[ignore = "需要可达的 SQL Server；连不上自动跳过"]
+    fn sqlserver_real_compare_self_matches() {
+        use super::{DiffStatus, SideSpec, compare_objects};
+        use crate::mock::Connection;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+
+        let host = std::env::var("DARO_MSSQL_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+        let port: u16 = std::env::var("DARO_MSSQL_PORT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(14330);
+        let db = std::env::var("DARO_MSSQL_DB").unwrap_or_else(|_| "daro_test".into());
+        let user = std::env::var("DARO_MSSQL_USER").unwrap_or_else(|_| "sa".into());
+        let pwd = std::env::var("DARO_MSSQL_PWD").unwrap_or_default();
+        let schema = std::env::var("DARO_MSSQL_SCHEMA").unwrap_or_else(|_| "dbo".into());
+
+        let conn = Connection::new(
+            "sc-mssql",
+            DbKind::SqlServer,
+            &host,
+            port,
+            &db,
+            &user,
+            &pwd,
+            "",
+            true,
+        );
+        let Some(tg) = crate::backend::Target::of(&conn, &db, &schema) else {
+            eprintln!("[mssql] skip：该连接没有可用查询驱动");
+            return;
+        };
+        if tg.execute("SELECT 1", 1).is_err() {
+            eprintln!("[mssql] skip：连不上 {host}:{port}");
+            return;
+        }
+        let side = || SideSpec {
+            conn: conn.clone(),
+            db: db.clone(),
+            schema: schema.clone(),
+        };
+        let progress = Arc::new(Mutex::new((0usize, 0usize)));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let opts = CompareOptions {
+            tables: true,
+            views: true,
+            matviews: false,
+            funcs: false,
+            procs: false,
+            triggers: true,
+        };
+        let r = compare_objects(&side(), &side(), opts, &progress, &cancel)
+            .expect("SQL Server 自比较失败");
+        assert!(
+            r.objects.iter().all(|o| matches!(o.status, DiffStatus::Same)),
+            "自比应全一致：{:?}",
+            r.objects
+                .iter()
+                .map(|o| (&o.name, o.status.label()))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// 真 SQL Server 双模式差异一轮：源 `DARO_MSSQL_SCHEMA`（默认 dbo）、目标
+    /// `DARO_MSSQL_DST_SCHEMA`（默认 dst）。目标端 `customers` 少一列且改长度 → 判「修改」；
+    /// `only_dst` 只在目标 → 判「删除（注释 DROP）」；`orders` / 触发器只在源 → 判「新增」。
+    /// 缺目标模式即跳过。
+    #[test]
+    #[ignore = "需要可达的 SQL Server 且备有 dst 模式；否则自动跳过"]
+    fn sqlserver_real_compare_reports_differences() {
+        use super::{DiffStatus, SideSpec, compare_objects};
+        use crate::mock::Connection;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+
+        let host = std::env::var("DARO_MSSQL_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+        let port: u16 = std::env::var("DARO_MSSQL_PORT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(14330);
+        let db = std::env::var("DARO_MSSQL_DB").unwrap_or_else(|_| "daro_test".into());
+        let user = std::env::var("DARO_MSSQL_USER").unwrap_or_else(|_| "sa".into());
+        let pwd = std::env::var("DARO_MSSQL_PWD").unwrap_or_default();
+        let src_schema = std::env::var("DARO_MSSQL_SCHEMA").unwrap_or_else(|_| "dbo".into());
+        let dst_schema = std::env::var("DARO_MSSQL_DST_SCHEMA").unwrap_or_else(|_| "dst".into());
+
+        let src_conn =
+            Connection::new("sc-mssql-src", DbKind::SqlServer, &host, port, &db, &user, &pwd, "", true);
+        let dst_conn =
+            Connection::new("sc-mssql-dst", DbKind::SqlServer, &host, port, &db, &user, &pwd, "", true);
+        let probe = dst_conn.clone();
+        let Some(tg) = crate::backend::Target::of(&probe, &db, &dst_schema) else {
+            eprintln!("[mssql-diff] skip：无驱动");
+            return;
+        };
+        let has_dst = tg
+            .execute(
+                &format!(
+                    "SELECT 1 FROM sys.schemas WHERE name = '{}'",
+                    dst_schema.replace('\'', "''")
+                ),
+                10,
+            )
+            .map(|o| o.select.map(|p| !p.rows.is_empty()).unwrap_or(false))
+            .unwrap_or(false);
+        if !has_dst {
+            eprintln!("[mssql-diff] skip：没有 {dst_schema} 模式");
+            return;
+        }
+        let src = SideSpec {
+            conn: src_conn,
+            db: db.clone(),
+            schema: src_schema,
+        };
+        let dst = SideSpec {
+            conn: dst_conn,
+            db: db.clone(),
+            schema: dst_schema,
+        };
+        let progress = Arc::new(Mutex::new((0usize, 0usize)));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let opts = CompareOptions {
+            tables: true,
+            views: true,
+            matviews: false,
+            funcs: false,
+            procs: false,
+            triggers: true,
+        };
+        let r = compare_objects(&src, &dst, opts, &progress, &cancel)
+            .expect("SQL Server 差异比较失败");
+        let find = |cat: u8, name: &str| {
+            r.objects
+                .iter()
+                .find(|o| o.cat == cat && o.name == name)
+                .map(|o| o.status.label())
+        };
+        // customers：dbo 有 email、dst 没有 → 修改
+        assert_eq!(find(0, "customers"), Some("修改"), "{:?}", r.objects.iter().map(|o| (&o.name, o.status.label())).collect::<Vec<_>>());
+        // 源端的 orders 在目标缺失 → 新增
+        assert_eq!(find(0, "orders"), Some("新增"));
+        // 只在目标的 only_dst → 删除（注释 DROP）
+        assert_eq!(find(0, "only_dst"), Some("删除"));
+        // 脚本应把源端列补到目标：ADD COLUMN [dst].[customers].email
+        assert!(
+            r.script.contains("ADD "),
+            "差异脚本应含补列语句：{}",
+            r.script
+        );
+        assert!(r.script.contains("email"), "脚本里要有被删的 email 列：{}", r.script);
+        // 只读目标不写库：这里没有部署，断言无副作用靠未调用 run_script 保证
+        let _ = DiffStatus::Same;
+    }
+
+    /// 真 Oracle 自比一轮：验证 `read_oracle_design` / 各 loader 在真字典上不报错。
+    /// 本机默认无 Oracle，连不上即跳过；`DARO_ORA_*` 提供连接串时才真跑。
+    #[test]
+    #[ignore = "需要可达的 Oracle；连不上自动跳过"]
+    fn oracle_real_compare_self_matches() {
+        use super::{DiffStatus, SideSpec, compare_objects};
+        use crate::mock::Connection;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+
+        let Ok(host) = std::env::var("DARO_ORA_HOST") else {
+            eprintln!("[oracle] skip：未设 DARO_ORA_HOST");
+            return;
+        };
+        let port: u16 = std::env::var("DARO_ORA_PORT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1521);
+        let db = std::env::var("DARO_ORA_SERVICE").unwrap_or_else(|_| "ORCL".into());
+        let user = std::env::var("DARO_ORA_USER").unwrap_or_else(|_| "system".into());
+        let pwd = std::env::var("DARO_ORA_PWD").unwrap_or_default();
+        let schema = std::env::var("DARO_ORA_SCHEMA").unwrap_or_else(|_| user.to_ascii_uppercase());
+
+        let conn = Connection::new(
+            "sc-ora",
+            DbKind::Oracle,
+            &host,
+            port,
+            &db,
+            &user,
+            &pwd,
+            "",
+            true,
+        );
+        let Some(tg) = crate::backend::Target::of(&conn, &db, &schema) else {
+            eprintln!("[oracle] skip：该连接没有可用查询驱动");
+            return;
+        };
+        if tg.execute("SELECT 1 FROM DUAL", 1).is_err() {
+            eprintln!("[oracle] skip：连不上 {host}:{port}");
+            return;
+        }
+        let side = || SideSpec {
+            conn: conn.clone(),
+            db: db.clone(),
+            schema: schema.clone(),
+        };
+        let progress = Arc::new(Mutex::new((0usize, 0usize)));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let opts = CompareOptions {
+            tables: true,
+            views: true,
+            matviews: true,
+            funcs: false,
+            procs: false,
+            triggers: true,
+        };
+        let r = compare_objects(&side(), &side(), opts, &progress, &cancel)
+            .expect("Oracle 自比较失败");
+        assert!(
+            r.objects.iter().all(|o| matches!(o.status, DiffStatus::Same)),
+            "自比应全一致：{:?}",
+            r.objects
+                .iter()
+                .map(|o| (&o.name, o.status.label()))
+                .collect::<Vec<_>>()
+        );
     }
 }

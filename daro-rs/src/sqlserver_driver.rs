@@ -718,6 +718,7 @@ fn take_page(
             rows.push(vals);
         }
         Ok(SelectPage {
+            fetch_ms: 0,
             columns,
             rows,
             keys,
@@ -860,6 +861,7 @@ fn execute_on(conn: &mut Conn, stmt: &str, max_rows: usize) -> Result<ExecOutcom
         };
         Ok(ExecOutcome {
             select: Some(SelectPage {
+                fetch_ms: 0,
                 columns,
                 rows,
                 keys: Vec::new(),

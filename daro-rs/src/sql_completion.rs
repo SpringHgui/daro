@@ -1,4 +1,4 @@
-﻿//! SQL 补全（迁移自 Flutter 版 `lib/data/sql_completions.dart`，再按 gpui 编辑器能力加强）。
+//! SQL 补全（迁移自 Flutter 版 `lib/data/sql_completions.dart`，再按 gpui 编辑器能力加强）。
 //!
 //! 词表仍然是五类：关键字 / 函数 / 表 / 列；但匹配与排序不再只看「整篇文档里
 //! 光标前的一个词」：

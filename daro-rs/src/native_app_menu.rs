@@ -23,6 +23,7 @@ use gpui_kit::component::input as ed;
 use gpui_kit::*;
 
 use crate::zed_icons::IconTheme;
+use crate::i18n::tr_cn;
 use crate::{
     Act, CloseAllTabs, CloseTab, DaroApp, EditFindNext, EditSelectStmt, GridCopy, GridPaste,
     GridRedo, GridSelectAll, GridUndo, MinimizeWindow, OpenExtensions, OpenOptions, QuitApp,
@@ -33,6 +34,11 @@ use crate::{
 
 /// 第一栏（应用菜单）的名字。macOS 会把它画成程序名那一栏。
 pub(crate) const APP_MENU_NAME: &str = "daro-rs";
+
+/// 顶层菜单名（走就地翻译）。集中一处，方便英文表统一收口。
+fn menu_named(name: &str, items: Vec<MenuItem>) -> Menu {
+    Menu::new(tr_cn(name)).items(items)
+}
 
 /// 系统菜单栏的一条命令。`arg` 的含义按命令而定（已保存查询 / 收藏槽位 /
 /// 结果页下标 / 排序列 / 引号字符），点击时再回查状态，菜单里不烘死对象。
@@ -77,6 +83,8 @@ pub(crate) enum Cmd {
     ClearFavorite,
     ClearAllFavorites,
     StructureCompare,
+    DataTransfer,
+    ToggleLanguage,
     Cli,
     ComingSoon,
     DesignTable,
@@ -105,8 +113,13 @@ impl MenuCmd {
     }
 }
 
-fn mi(label: impl Into<SharedString>, cmd: Cmd) -> MenuItem {
-    MenuItem::action(label, MenuCmd::new(cmd, 0))
+fn mi(label: impl Into<String>, cmd: Cmd) -> MenuItem {
+    MenuItem::action(tr_cn(label), MenuCmd::new(cmd, 0))
+}
+
+/// 直接挂 gpui 动作（Save / Copy / Quit…）的菜单项：标签走就地翻译，动作原样。
+fn ma(label: impl Into<String>, action: impl Action) -> MenuItem {
+    MenuItem::action(tr_cn(label), action)
 }
 
 fn icon_theme_menu(app: &DaroApp) -> MenuItem {
@@ -119,25 +132,25 @@ fn icon_theme_menu(app: &DaroApp) -> MenuItem {
     )
 }
 
-fn mi_arg(label: impl Into<SharedString>, cmd: Cmd, arg: u32) -> MenuItem {
-    MenuItem::action(label, MenuCmd::new(cmd, arg))
+fn mi_arg(label: impl Into<String>, cmd: Cmd, arg: u32) -> MenuItem {
+    MenuItem::action(tr_cn(label), MenuCmd::new(cmd, arg))
 }
 
-fn mi_disabled(label: impl Into<SharedString>, cmd: Cmd, disabled: bool) -> MenuItem {
+fn mi_disabled(label: impl Into<String>, cmd: Cmd, disabled: bool) -> MenuItem {
     mi(label, cmd).disabled(disabled)
 }
 
 /// 参考界面里存在、daro 还没做的条目：保持灰态占位，不留「点了没反应」的入口。
-fn dead(label: impl Into<SharedString>) -> MenuItem {
-    MenuItem::action(label, NoAction).disabled(true)
+fn dead(label: impl Into<String>) -> MenuItem {
+    MenuItem::action(tr_cn(label), NoAction).disabled(true)
 }
 
 fn sep() -> MenuItem {
     MenuItem::separator()
 }
 
-fn sub(name: impl Into<SharedString>, items: Vec<MenuItem>) -> MenuItem {
-    MenuItem::submenu(Menu::new(name).items(items))
+fn sub(name: impl Into<String>, items: Vec<MenuItem>) -> MenuItem {
+    MenuItem::submenu(Menu::new(tr_cn(name)).items(items))
 }
 
 /// 与窗口内菜单同一句灰字占位（口径抄 `view_bar_menu` 那一批）。
@@ -176,10 +189,10 @@ fn app_menu(app: &DaroApp) -> Menu {
         sep(),
         mi("检查更新...", Cmd::CheckUpdates),
         sep(),
-        MenuItem::action("设置...", OpenOptions),
+        ma("设置...", OpenOptions),
         mi("主题...", Cmd::ThemePicker),
         icon_theme_menu(app),
-        MenuItem::action("扩展...", OpenExtensions),
+        ma("扩展...", OpenExtensions),
         sub(
             "面板布局",
             vec![
@@ -198,7 +211,7 @@ fn app_menu(app: &DaroApp) -> Menu {
         mi("隐藏其他", Cmd::HideOthers),
         mi("显示全部", Cmd::ShowAll),
         sep(),
-        MenuItem::action("退出 daro-rs", QuitApp),
+        ma("退出 daro-rs", QuitApp),
     ])
 }
 
@@ -236,7 +249,7 @@ fn file_menu(app: &DaroApp, bare: bool) -> Menu {
     // 没有落点，留着就是假入口。
     if !bare {
         items.push(sep());
-        items.push(MenuItem::action("保存", Save));
+        items.push(ma("保存", Save));
         items.push(mi_disabled("另存为...", Cmd::SaveAs, !has_query));
         items.push(dead("另存为外部文件..."));
         items.push(sep());
@@ -254,11 +267,11 @@ fn file_menu(app: &DaroApp, bare: bool) -> Menu {
     items.push(mi("管理云...", Cmd::ComingSoon));
     items.push(sep());
     items.push(mi("关闭窗口", Cmd::CloseWindow));
-    items.push(MenuItem::action("关闭选项卡", CloseTab).disabled(bare));
+    items.push(ma("关闭选项卡", CloseTab).disabled(bare));
     items.push(sep());
-    items.push(MenuItem::action("退出 daro-rs", QuitApp));
-    Menu::new("文件").items(items)
-}
+    items.push(ma("退出 daro-rs", QuitApp));
+    Menu::new(tr_cn("文件")).items(items)
+    }
 
 fn recent_queries_menu(app: &DaroApp) -> MenuItem {
     let mut items = Vec::new();
@@ -290,11 +303,11 @@ fn edit_menu(app: &DaroApp, bare: bool) -> Menu {
             .iter()
             .any(|&act| app.object_ref(act).is_some());
         let has_clip = app.table_clip.is_some() || app.object_clip.is_some();
-        return Menu::new("编辑").items(vec![
-            MenuItem::action("复制", GridCopy).disabled(!has_sel),
-            MenuItem::action("粘贴", GridPaste).disabled(!has_clip),
+        return Menu::new(tr_cn("编辑")).items(vec![
+            ma("复制", GridCopy).disabled(!has_sel),
+            ma("粘贴", GridPaste).disabled(!has_clip),
             sep(),
-            MenuItem::action("全选", GridSelectAll)
+            ma("全选", GridSelectAll)
                 .disabled(app.pane_objects_visible().is_empty()),
         ]);
     }
@@ -304,12 +317,12 @@ fn edit_menu(app: &DaroApp, bare: bool) -> Menu {
         let quote = |label: &str, ch: char| {
             mi_arg(label, Cmd::QuoteCopy, ch as u32).disabled(!has_sel)
         };
-        return Menu::new("编辑").items(vec![
-            MenuItem::action("撤消", ed::Undo),
-            MenuItem::action("重做", ed::Redo),
+        return Menu::new(tr_cn("编辑")).items(vec![
+            ma("撤消", ed::Undo),
+            ma("重做", ed::Redo),
             sep(),
-            MenuItem::action("剪切", ed::Cut).disabled(!has_sel),
-            MenuItem::action("复制", ed::Copy).disabled(!has_sel),
+            ma("剪切", ed::Cut).disabled(!has_sel),
+            ma("复制", ed::Copy).disabled(!has_sel),
             sub(
                 "含引号复制",
                 vec![
@@ -318,42 +331,42 @@ fn edit_menu(app: &DaroApp, bare: bool) -> Menu {
                     quote("反引号 `…`", '`'),
                 ],
             ),
-            MenuItem::action("粘贴", ed::Paste),
+            ma("粘贴", ed::Paste),
             dead("从剪贴板堆栈粘贴"),
             placeholder_sub("线条"),
             sep(),
-            MenuItem::action("选择当前语句", EditSelectStmt),
-            MenuItem::action("全选", ed::SelectAll),
+            ma("选择当前语句", EditSelectStmt),
+            ma("全选", ed::SelectAll),
             sep(),
-            MenuItem::action("查找", QueryFind),
-            MenuItem::action("查找下一个", EditFindNext),
-            MenuItem::action("替换", QueryReplace),
+            ma("查找", QueryFind),
+            ma("查找下一个", EditFindNext),
+            ma("替换", QueryReplace),
             sep(),
             sub(
                 "代码补全",
-                vec![MenuItem::action("显示代码补全", ed::ShowCompletions)],
+                vec![ma("显示代码补全", ed::ShowCompletions)],
             ),
             dead("创建片段"),
         ]);
     }
 
     let (can_undo, can_redo) = app.grid_undo_state();
-    Menu::new("编辑").items(vec![
-        MenuItem::action("撤消", GridUndo).disabled(!can_undo),
-        MenuItem::action("重做", GridRedo).disabled(!can_redo),
+    Menu::new(tr_cn("编辑")).items(vec![
+        ma("撤消", GridUndo).disabled(!can_undo),
+        ma("重做", GridRedo).disabled(!can_redo),
         sep(),
         dead("剪切"),
-        MenuItem::action("复制", GridCopy),
+        ma("复制", GridCopy),
         sub(
             "含引号复制",
             vec![dead("单引号 '…'"), dead("双引号 \"…\""), dead("反引号 `…`")],
         ),
-        MenuItem::action("粘贴", GridPaste),
+        ma("粘贴", GridPaste),
         dead("从剪贴板堆栈粘贴"),
         placeholder_sub("线条"),
         sep(),
         dead("选择当前语句"),
-        MenuItem::action("全选", GridSelectAll),
+        ma("全选", GridSelectAll),
         sep(),
         dead("查找"),
         dead("查找下一个"),
@@ -399,7 +412,7 @@ fn view_menu(app: &DaroApp, bare: bool) -> Menu {
 
     if bare {
         // 「刚打开」态：树级条目，刷新 / 结果 / 网格视图那一组不出现。
-        return Menu::new("查看").items(vec![
+        return Menu::new(tr_cn("查看")).items(vec![
             nav,
             info,
             // 列表＝对象面板的列表视图（和「显示 ▸」那两档同一份 list_view）。
@@ -436,15 +449,15 @@ fn view_menu(app: &DaroApp, bare: bool) -> Menu {
         ],
     );
 
-    Menu::new("查看").items(vec![
-        MenuItem::action("刷新", RefreshView),
+    Menu::new(tr_cn("查看")).items(vec![
+        ma("刷新", RefreshView),
         sep(),
         nav,
         info,
         dead("查询编辑器"),
         sub("结果", result_items(app)),
         sep(),
-        MenuItem::action("网格视图", NoAction).checked(true),
+        ma("网格视图", NoAction).checked(true),
         mi("表单视图", Cmd::ComingSoon),
         sep(),
         dead("单元格编辑器"),
@@ -470,7 +483,7 @@ fn result_items(app: &DaroApp) -> Vec<MenuItem> {
     }
     items.push(sep());
     items.push(
-        MenuItem::action("在编辑器下方显示结果", NoAction).checked(true),
+        ma("在编辑器下方显示结果", NoAction).checked(true),
     );
     items.push(dead("在编辑器旁边显示结果"));
     items.push(dead("在新页面显示结果"));
@@ -490,14 +503,14 @@ fn format_menu(app: &DaroApp) -> Menu {
         sub(
             "缩进",
             vec![
-                MenuItem::action("增加缩排", ed::Indent),
-                MenuItem::action("减少缩排", ed::Outdent),
+                ma("增加缩排", ed::Indent),
+                ma("减少缩排", ed::Outdent),
             ],
         )
     } else {
         sub("缩进", vec![dead("增加缩排"), dead("减少缩排")])
     };
-    Menu::new("格式").items(vec![
+    Menu::new(tr_cn("格式")).items(vec![
         indent,
         placeholder_sub("注释"),
         placeholder_sub("转换大小写"),
@@ -553,38 +566,39 @@ fn favorites_menu(app: &DaroApp) -> Menu {
     }
     items.push(sep());
     items.push(sub("清除收藏夹", clear));
-    Menu::new("收藏夹").items(items)
+    Menu::new(tr_cn("收藏夹")).items(items)
 }
 
 fn tools_menu() -> Menu {
-    Menu::new("工具").items(vec![
-        dead("数据传输..."),
+    Menu::new(tr_cn("工具")).items(vec![
+        mi("数据传输...", Cmd::DataTransfer),
         dead("数据生成..."),
         dead("数据脱敏..."),
         dead("数据字典..."),
         dead("数据同步..."),
         mi("结构同步...", Cmd::StructureCompare),
         mi("命令列界面...", Cmd::Cli),
+        mi("语言 / Language", Cmd::ToggleLanguage),
         placeholder_sub("服务器监控"),
         dead("在数据库或模式中查找..."),
         sep(),
         dead("历史日志..."),
         sep(),
-        MenuItem::action("选项...", OpenOptions),
+        ma("选项...", OpenOptions),
     ])
 }
 
 fn window_menu(fullscreen: bool) -> Menu {
-    Menu::new("窗口").items(vec![
-        MenuItem::action("最小化", MinimizeWindow),
-        MenuItem::action("全屏", ToggleFullscreen).checked(fullscreen),
+    Menu::new(tr_cn("窗口")).items(vec![
+        ma("最小化", MinimizeWindow),
+        ma("全屏", ToggleFullscreen).checked(fullscreen),
         sep(),
-        MenuItem::action("关闭所有选项卡", CloseAllTabs),
+        ma("关闭所有选项卡", CloseAllTabs),
     ])
 }
 
 fn help_menu() -> Menu {
-    Menu::new("帮助").items(vec![
+    Menu::new(tr_cn("帮助")).items(vec![
         mi("提供 daro 反馈意见...", Cmd::Feedback),
         sep(),
         mi("检查更新...", Cmd::CheckUpdates),
@@ -606,7 +620,7 @@ fn table_menu(app: &DaroApp) -> Menu {
         None => vec![dead("当前没有可排序的列")],
     };
     let can_design = app.active_object_act().is_some();
-    Menu::new("表").items(vec![
+    Menu::new(tr_cn("表")).items(vec![
         mi_disabled(
             "开始事务",
             Cmd::BeginTransaction,
@@ -628,20 +642,20 @@ fn table_menu(app: &DaroApp) -> Menu {
         sep(),
         mi("AI 自动填充...", Cmd::ComingSoon),
         sep(),
-        MenuItem::action("刷新", RefreshView),
+        ma("刷新", RefreshView),
     ])
 }
 
 fn query_menu(app: &DaroApp) -> Menu {
     if app.active_query_id().is_none() {
-        return Menu::new("查询").items(vec![dead("（没有激活的查询页）")]);
+        return Menu::new(tr_cn("查询")).items(vec![dead("（没有激活的查询页）")]);
     }
     let (running, stopping, continue_on_error) = active_query_state(app)
         .map(|q| (q.job.is_some(), q.stopping, q.continue_on_error))
         .unwrap_or((false, false, false));
-    Menu::new("查询").items(vec![
-        MenuItem::action("运行", QueryRun),
-        MenuItem::action("运行当前语句", QueryRunStmt),
+    Menu::new(tr_cn("查询")).items(vec![
+        ma("运行", QueryRun),
+        ma("运行当前语句", QueryRunStmt),
         MenuItem::action(if stopping { "停止中…" } else { "停止" }, QueryStop)
             .disabled(!running || stopping),
         mi("遇到错误时继续", Cmd::ToggleContinueOnError).checked(continue_on_error),
@@ -814,7 +828,7 @@ pub(crate) fn run_menu_command(
                 Cmd::NewView => 1,
                 _ => 3,
             };
-            app.open_new_designer(Act::Obj(c, d, s, k, 0), window, cx);
+            app.open_new_designer(Act::Obj(c, d, s, k, 0), 0, window, cx);
         }
         Cmd::ImportConnections => crate::ncx_import_dialog::open_ncx_import(me, app.dark, cx),
         Cmd::ExportConnections => crate::ncx_export_dialog::open_ncx_export(me, app.dark, cx),
@@ -908,6 +922,10 @@ pub(crate) fn run_menu_command(
         Cmd::StructureCompare => {
             let _ = crate::structure_compare::open_structure_compare(me, app.dark, cx);
         }
+        Cmd::DataTransfer => {
+            let _ = crate::data_transfer_dialog::open_data_transfer(me, app.dark, cx);
+        }
+        Cmd::ToggleLanguage => app.toggle_language(cx),
         Cmd::Cli => app.open_cli(None, cx),
         Cmd::ComingSoon => crate::ent_coming_soon(app.dark, cx),
         Cmd::DesignTable => {
@@ -1002,6 +1020,8 @@ mod tests {
 
     #[gpui_kit::test]
     fn native_menu_bar_matches_bare_context(cx: &mut TestAppContext) {
+        let _lang = crate::i18n::lock_lang();
+        crate::i18n::set_lang(crate::i18n::Lang::Chinese);
         isolate_store("natvmenubare");
         let (_handle, app) = open_app(cx);
         let menus = app.read_with(cx, |a, _| build_menus(a, false));
@@ -1036,6 +1056,8 @@ mod tests {
 
     #[gpui_kit::test]
     fn native_menu_bar_adds_query_menu_and_tracks_state(cx: &mut TestAppContext) {
+        let _lang = crate::i18n::lock_lang();
+        crate::i18n::set_lang(crate::i18n::Lang::Chinese);
         isolate_store("natvmenuquery");
         let (handle, app) = open_app(cx);
         cx.update_window(handle, |_, window, cx| {
@@ -1081,6 +1103,8 @@ mod tests {
 
     #[gpui_kit::test]
     fn native_menu_revision_follows_menu_visible_state(cx: &mut TestAppContext) {
+        let _lang = crate::i18n::lock_lang();
+        crate::i18n::set_lang(crate::i18n::Lang::Chinese);
         isolate_store("natvmenurev");
         let (_handle, app) = open_app(cx);
         app.update(cx, |a, _| {

@@ -373,6 +373,7 @@ fn quote_str(s: &str) -> String {
 fn page_of(body: &str, columns: Vec<ColMeta>, pk: &[usize], max_rows: usize) -> Result<SelectPage, String> {
     if body.trim().is_empty() {
         return Ok(SelectPage {
+            fetch_ms: 0,
             columns,
             rows: Vec::new(),
             keys: Vec::new(),
@@ -410,6 +411,7 @@ fn page_of(body: &str, columns: Vec<ColMeta>, pk: &[usize], max_rows: usize) -> 
         rows.push(vals);
     }
     Ok(SelectPage {
+        fetch_ms: 0,
         columns,
         rows,
         keys,

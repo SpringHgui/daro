@@ -1,4 +1,4 @@
-﻿//! SQL 语法高亮（迁移自 Flutter 版 `lib/theme/sql_highlight.dart` 的配色与
+//! SQL 语法高亮（迁移自 Flutter 版 `lib/theme/sql_highlight.dart` 的配色与
 //! re_highlight 的 SQL 语法口径）。
 //!
 //! Flutter 版用 `re_highlight` 的 `langSql` 语法 + 两张固定配色表

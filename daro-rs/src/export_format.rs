@@ -184,6 +184,10 @@ pub struct RowEncoder {
     quote_all: bool,
     bom: bool,
     pretty: bool,
+    /// JSON：是否用「传统格式」外层 `{"RECORDS": [ ... ]}`（Navicat 兼容），false = 纯数组。
+    json_legacy: bool,
+    /// XML：是否用「属性格式」`<RECORD 列名="值" ... />`（Navicat 兼容），false = `<row><field>` 结构。
+    xml_attrs: bool,
     /// JSON：是否已经写过第一行（逗号分隔用）
     first: bool,
 }
@@ -214,8 +218,22 @@ impl RowEncoder {
             quote_all,
             bom,
             pretty,
+            json_legacy: false,
+            xml_attrs: false,
             first: true,
         }
+    }
+
+    /// 切换 JSON「传统格式」外层 `{"RECORDS": [ ... ]}`（对齐 Navicat 导出选项）。
+    pub fn with_json_legacy(mut self, legacy: bool) -> Self {
+        self.json_legacy = legacy;
+        self
+    }
+
+    /// 切换 XML「属性格式」`<RECORD 列名="值" />`（对齐 Navicat「使用属性格式」）。
+    pub fn with_xml_attrs(mut self, attrs: bool) -> Self {
+        self.xml_attrs = attrs;
+        self
     }
 
     /// 文件前导（BOM / 表头 / 容器开头）。
@@ -234,17 +252,30 @@ impl RowEncoder {
                 out
             }
             ExportFormat::Json => {
-                let mut out = String::from("[");
-                if self.pretty {
-                    out.push('\n');
+                if self.json_legacy {
+                    if self.pretty {
+                        "{\n  \"RECORDS\": [\n".to_string()
+                    } else {
+                        "{\"RECORDS\":[".to_string()
+                    }
+                } else {
+                    let mut out = String::from("[");
+                    if self.pretty {
+                        out.push('\n');
+                    }
+                    out
                 }
-                out
             }
             ExportFormat::Xml => {
                 let mut out = String::new();
                 out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
                 out.push_str(eol);
-                out.push_str(&format!("<table name=\"{}\">", xml_escape(&self.table)));
+                if self.xml_attrs {
+                    // Navicat「属性格式」：根 <RECORDS>，字段名作 <RECORD> 的属性。
+                    out.push_str("<RECORDS>");
+                } else {
+                    out.push_str(&format!("<table name=\"{}\">", xml_escape(&self.table)));
+                }
                 out.push_str(eol);
                 out
             }
@@ -313,23 +344,38 @@ impl RowEncoder {
                 }
             }
             ExportFormat::Xml => {
-                out.push_str("  <row>");
-                for (cix, col) in self.columns.iter().enumerate() {
-                    let cell = row.get(cix).map(|s| s.as_str()).unwrap_or("");
-                    if is_null(cell) {
+                if self.xml_attrs {
+                    // Navicat「属性格式」：一行一个 <RECORD 列="值" />，NULL 留空属性。
+                    out.push_str("  <RECORD");
+                    for (cix, col) in self.columns.iter().enumerate() {
+                        let cell = row.get(cix).map(|s| s.as_str()).unwrap_or("");
+                        let val = if is_null(cell) { "" } else { cell };
                         out.push_str(&format!(
-                            "<field name=\"{}\" null=\"true\" />",
-                            xml_escape(col)
-                        ));
-                    } else {
-                        out.push_str(&format!(
-                            "<field name=\"{}\">{}</field>",
-                            xml_escape(col),
-                            xml_escape(cell)
+                            " {}=\"{}\"",
+                            xml_escape_attr(col),
+                            xml_escape(val)
                         ));
                     }
+                    out.push_str("></RECORD>");
+                } else {
+                    out.push_str("  <row>");
+                    for (cix, col) in self.columns.iter().enumerate() {
+                        let cell = row.get(cix).map(|s| s.as_str()).unwrap_or("");
+                        if is_null(cell) {
+                            out.push_str(&format!(
+                                "<field name=\"{}\" null=\"true\" />",
+                                xml_escape(col)
+                            ));
+                        } else {
+                            out.push_str(&format!(
+                                "<field name=\"{}\">{}</field>",
+                                xml_escape(col),
+                                xml_escape(cell)
+                            ));
+                        }
+                    }
+                    out.push_str("</row>");
                 }
-                out.push_str("</row>");
                 out.push_str(eol);
             }
             ExportFormat::Html => {
@@ -354,13 +400,27 @@ impl RowEncoder {
         match self.format {
             ExportFormat::Txt | ExportFormat::Csv => String::new(),
             ExportFormat::Json => {
-                let mut out = String::from("]");
-                if self.pretty {
-                    out.push('\n');
+                if self.json_legacy {
+                    if self.pretty {
+                        "  ]\n}\n".to_string()
+                    } else {
+                        "]}".to_string()
+                    }
+                } else {
+                    let mut out = String::from("]");
+                    if self.pretty {
+                        out.push('\n');
+                    }
+                    out
                 }
-                out
             }
-            ExportFormat::Xml => format!("</table>{eol}"),
+            ExportFormat::Xml => {
+                if self.xml_attrs {
+                    format!("</RECORDS>{eol}")
+                } else {
+                    format!("</table>{eol}")
+                }
+            }
             ExportFormat::Html => {
                 let mut out = String::new();
                 out.push_str("</tbody>");
@@ -476,6 +536,19 @@ fn xml_escape(v: &str) -> String {
 
 fn html_escape(v: &str) -> String {
     xml_escape(v)
+}
+
+/// XML 属性名转义：把不允许出现在标签名 / 属性名里的字符替换为下划线，
+/// 保证「属性格式」导出的 `<RECORD 列名="值">` 仍是合法 XML。
+fn xml_escape_attr(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        match ch {
+            ' ' | '\t' | '\n' | '\r' | '<' | '>' | '&' | '"' | '\'' | '/' | '=' => out.push('_'),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// XML：`<table name="...">` 下每行一个 `<row>`，每字段一个 `<field>`。
@@ -652,5 +725,72 @@ mod tests {
         let out = encode_html("t", &cols, &rows);
         assert!(out.contains("<th>id</th>"));
         assert!(out.contains("<td class=\"null\"></td>"));
+    }
+
+    #[test]
+    fn json_legacy_records_wrapper() {
+        let cols = vec![s("id"), s("name")];
+        let rows = vec![vec![s("1"), s("NULL")], vec![s("2"), s("b")]];
+        // 传统格式：外层包 {"RECORDS": [ ... ]}；纯数组是不开时的行为。
+        let mut enc = RowEncoder::new(
+            ExportFormat::Json,
+            "t",
+            &cols,
+            DelimitedStyle::STANDARD,
+            true,
+            false,
+            false,
+            false,
+        )
+        .with_json_legacy(true);
+        let mut out = enc.start();
+        for r in &rows {
+            enc.push_row(r, &mut out);
+        }
+        out.push_str(&enc.finish());
+        assert_eq!(
+            out,
+            "{\"RECORDS\":[{\"id\": \"1\", \"name\": null},{\"id\": \"2\", \"name\": \"b\"}]}"
+        );
+        let pretty = RowEncoder::new(
+            ExportFormat::Json,
+            "t",
+            &cols,
+            DelimitedStyle::STANDARD,
+            true,
+            false,
+            false,
+            true,
+        )
+        .with_json_legacy(true);
+        assert_eq!(pretty.start(), "{\n  \"RECORDS\": [\n");
+        assert_eq!(pretty.finish(), "  ]\n}\n");
+    }
+
+    #[test]
+    fn xml_attribute_format() {
+        let cols = vec![s("id"), s("名称"), s("a b")];
+        let rows = vec![vec![s("1"), s("张三"), s("x")], vec![s("NULL"), s("a&b"), s("<q>")]];
+        let mut enc = RowEncoder::new(
+            ExportFormat::Xml,
+            "t",
+            &cols,
+            DelimitedStyle::STANDARD,
+            true,
+            false,
+            false,
+            false,
+        )
+        .with_xml_attrs(true);
+        let mut out = enc.start();
+        for r in &rows {
+            enc.push_row(r, &mut out);
+        }
+        out.push_str(&enc.finish());
+        assert!(out.contains("<RECORDS>"));
+        // 属性名里的空格转下划线；值走实体转义；NULL 留空属性。
+        assert!(out.contains("<RECORD id=\"1\" 名称=\"张三\" a_b=\"x\"></RECORD>"));
+        assert!(out.contains("<RECORD id=\"\" 名称=\"a&amp;b\" a_b=\"&lt;q&gt;\"></RECORD>"));
+        assert!(out.ends_with("</RECORDS>\r\n"));
     }
 }

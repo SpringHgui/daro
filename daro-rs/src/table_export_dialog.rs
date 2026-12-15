@@ -1,4 +1,4 @@
-﻿//! 「导出表数据」对话框（迁移自 Flutter `lib/data/db_export.dart` 的导出表路径）。
+//! 「导出表数据」对话框（迁移自 Flutter `lib/data/db_export.dart` 的导出表路径）。
 //!
 //! 与「导出结果」的区别：这里多 SQL 格式，且写盘走 [table_export] 的分块写入接口。
 //! 远程表的整表取数和写盘都在后台线程跑：取数按页回填进度，写盘把
@@ -15,7 +15,7 @@ use gpui_kit::*;
 
 use crate::export_format::DelimitedStyle;
 use crate::palette::Palette;
-use crate::table_export::{self, ExportError, TableExportSettings, TableFormat};
+use crate::table_export::{self, ExportError, SqlSyntax, TableExportSettings, TableFormat};
 use crate::{db_types, mock, to_hsla, ui, DaroApp};
 
 
@@ -97,6 +97,13 @@ struct TableExportDialog {
     with_header: bool,
     bom: bool,
     pretty_json: bool,
+    // SQL 档：Navicat 语法变体 / 每批行数 / 事务包裹
+    sql_syntax: SqlSyntax,
+    batch_rows: usize,
+    with_transaction: bool,
+    // JSON 传统格式包裹、XML 属性格式
+    json_legacy: bool,
+    xml_attrs: bool,
     path: Entity<InputState>,
     auto_path: bool,
     error: Option<String>,
@@ -170,6 +177,11 @@ impl TableExportDialog {
             with_header: true,
             bom: true,
             pretty_json: true,
+            sql_syntax: SqlSyntax::Batched,
+            batch_rows: 200,
+            with_transaction: false,
+            json_legacy: false,
+            xml_attrs: false,
             path,
             auto_path: true,
             error: None,
@@ -220,8 +232,12 @@ impl TableExportDialog {
             bom: self.bom,
             pretty_json: self.pretty_json,
             quote_all: false,
-            batch_rows: 200,
+            batch_rows: self.batch_rows,
             is_mysql: self.is_mysql,
+            sql_syntax: self.sql_syntax,
+            with_transaction: self.with_transaction,
+            json_legacy: self.json_legacy,
+            xml_attrs: self.xml_attrs,
         }
     }
 
@@ -467,16 +483,52 @@ impl TableExportDialog {
             block = block.child(row);
         } else if self.format == TableFormat::Json {
             let me4 = me.clone();
+            let me5 = me.clone();
+            block = block.child(
+                h_flex()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(ui::checkbox(
+                        "tpretty",
+                        "缩进美化",
+                        self.pretty_json,
+                        true,
+                        dark,
+                        move |_, _, cx| {
+                            me4.update(cx, |this, cx| {
+                                this.pretty_json = !this.pretty_json;
+                                this.done = None;
+                                cx.notify();
+                            });
+                        },
+                    ))
+                    .child(ui::checkbox(
+                        "tjsonlegacy",
+                        "传统格式 {\"RECORDS\":[…]}（Navicat 兼容）",
+                        self.json_legacy,
+                        true,
+                        dark,
+                        move |_, _, cx| {
+                            me5.update(cx, |this, cx| {
+                                this.json_legacy = !this.json_legacy;
+                                this.done = None;
+                                cx.notify();
+                            });
+                        },
+                    )),
+            );
+        } else if self.format == TableFormat::Xml {
+            let mx = me.clone();
             block = block.child(
                 h_flex().gap(px(8.)).items_center().child(ui::checkbox(
-                    "tpretty",
-                    "缩进美化",
-                    self.pretty_json,
+                    "txmlattrs",
+                    "使用属性格式 <RECORD 列=\"值\" />（Navicat 兼容）",
+                    self.xml_attrs,
                     true,
                     dark,
                     move |_, _, cx| {
-                        me4.update(cx, |this, cx| {
-                            this.pretty_json = !this.pretty_json;
+                        mx.update(cx, |this, cx| {
+                            this.xml_attrs = !this.xml_attrs;
                             this.done = None;
                             cx.notify();
                         });
@@ -484,9 +536,68 @@ impl TableExportDialog {
                 )),
             );
         } else if self.format == TableFormat::Sql {
-            block = block.child(div().text_xs().text_color(muted).child(
-                "按每 200 行一条 INSERT 生成；数字不加引号，NULL 原样，字符串单引号转义。",
-            ));
+            // 语法变体：完整 / 延伸 / 批量（带列名）。
+            let mut srow = h_flex().gap(px(8.)).items_center();
+            srow = srow
+                .child(div().w(px(52.)).text_xs().text_color(muted).child("INSERT"))
+                .children(SqlSyntax::ALL.into_iter().map(|syn| {
+                    let me = me.clone();
+                    let selected = self.sql_syntax == syn;
+                    ui::segment(
+                        ("tsqlsyn", syn as usize),
+                        syn.label(),
+                        selected,
+                        dark,
+                        move |_, _, cx| {
+                            me.update(cx, |this, cx| {
+                                this.sql_syntax = syn;
+                                this.done = None;
+                                cx.notify();
+                            });
+                        },
+                    )
+                }));
+            block = block.child(srow);
+            // 每批行数（Extended / Batched 一条 INSERT 带多少行；Complete 逐行不受影响）。
+            let mut brow = h_flex().gap(px(8.)).items_center();
+            brow = brow
+                .child(div().w(px(52.)).text_xs().text_color(muted).child("每批"))
+                .children([100usize, 200, 500, 1000].into_iter().map(|n| {
+                    let me = me.clone();
+                    let selected = self.batch_rows == n;
+                    ui::segment(
+                        ("tsqlbatch", n),
+                        format!("{n} 行"),
+                        selected,
+                        dark,
+                        move |_, _, cx| {
+                            me.update(cx, |this, cx| {
+                                this.batch_rows = n;
+                                this.done = None;
+                                cx.notify();
+                            });
+                        },
+                    )
+                }));
+            block = block.child(brow);
+            // 事务包裹。
+            let mtx = me.clone();
+            block = block.child(
+                h_flex().gap(px(8.)).items_center().child(ui::checkbox(
+                    "tsqltxn",
+                    "用事务包裹（BEGIN / COMMIT）",
+                    self.with_transaction,
+                    true,
+                    dark,
+                    move |_, _, cx| {
+                        mtx.update(cx, |this, cx| {
+                            this.with_transaction = !this.with_transaction;
+                            this.done = None;
+                            cx.notify();
+                        });
+                    },
+                )),
+            );
         }
         block
     }

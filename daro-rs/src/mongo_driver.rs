@@ -283,6 +283,7 @@ fn docs_to_page(docs: &[Document], truncated: bool) -> SelectPage {
         })
         .collect();
     SelectPage {
+        fetch_ms: 0,
         columns,
         rows,
         keys: Vec::new(),

@@ -1073,6 +1073,7 @@ fn page_of(conn: &Arc<Connection>, t0: Instant, res: Arc<QueryResult>, columns: 
     })?;
     let base = columns.len();
     let mut out = SelectPage {
+        fetch_ms: 0,
         columns,
         rows,
         // 行身份直接取网格里已渲染好的键格：写回 WHERE 用的就是这个文本，

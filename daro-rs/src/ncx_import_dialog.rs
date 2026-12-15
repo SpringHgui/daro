@@ -1,4 +1,4 @@
-﻿//! `.ncx` 兼容格式 导入向导（迁移自 Flutter 版
+//! `.ncx` 兼容格式 导入向导（迁移自 Flutter 版
 //! `lib/widgets/ncx_import_dialog.dart`）。
 //!
 //! 流程与 Flutter 版一致：选文件 → 解析 + 解密已保存密码 → 勾选条目 → 写入连接树。

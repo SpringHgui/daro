@@ -379,7 +379,13 @@ pub fn scan(
             pipe.cmd("TYPE").arg(key);
             pipe.cmd("TTL").arg(key);
         }
-        let replies: Vec<Value> = pipe.query(c).map_err(err)?;
+        // 空页不发流水线：redis-rs 对空 pipeline 会报「empty command」，扫空库（真服务器常见）
+        // 就会整次 SCAN 失败——mock 里总有键，测不到这条。
+        let replies: Vec<Value> = if keys.is_empty() {
+            Vec::new()
+        } else {
+            pipe.query(c).map_err(err)?
+        };
         let mut it = replies.into_iter();
         let mut out = Vec::with_capacity(keys.len());
         for key in keys {
@@ -1380,7 +1386,41 @@ mod tests {
         let cmd = f.last("HSCAN").unwrap();
         assert!(
             cmd.iter().all(|a| !a.eq_ignore_ascii_case(b"MATCH")),
-            "没有过滤词就不该发 MATCH"
+            "没有过滤词就不该带 MATCH"
         );
+    }
+
+    /// 真 Redis 键浏览一轮：默认打 `127.0.0.1:6379`（本机 `daro-redis-probe`，口令 `Daro#Probe1`），
+    /// 用 `REDIS_HOST/PORT/PASS` 覆盖。断言 SCAN 能列出 `probe:*`、读到一个 string 值、
+    /// 并做一次 set→read→delete 往返。连不上即跳过。补 mock RESP 服务测不到的「真服务器」面。
+    #[test]
+    #[ignore = "需要可达的 Redis；连不上自动跳过"]
+    fn live_redis_scan_read_and_write_roundtrip() {
+        let host = std::env::var("REDIS_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+        let port: u16 = std::env::var("REDIS_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(6379);
+        let password = std::env::var("REDIS_PASS").unwrap_or_else(|_| "Daro#Probe1".into());
+        let p = Params { host: host.clone(), port, user: String::new(), password };
+
+        let page = match scan("live-kv", &p, 0, 0, "", "", 1000) {
+            Ok(pg) => pg,
+            Err(e) => {
+                eprintln!("[kv] skip：连不上或扫描失败：{e}");
+                return;
+            }
+        };
+        // 夹具建了 probe:greeting（string）与 probe:user（hash）。
+        let greeting = page.keys.iter().find(|k| k.key == b"probe:greeting".to_vec());
+        assert!(greeting.is_some(), "应扫到 probe:greeting，实际：{:?}", page.keys.iter().map(|k| String::from_utf8_lossy(&k.key).to_string()).collect::<Vec<_>>());
+        assert_eq!(greeting.unwrap().rtype, "string", "greeting 类型应是 string");
+
+        let v = read_value("live-kv", &p, 0, b"probe:greeting", 0, VALUE_LIMIT).unwrap();
+        assert_eq!(v.rows[0].value, b"hello kv".to_vec(), "string 值应读回");
+
+        // set → read → delete 往返（真服务器）。
+        set_string("live-kv", &p, 0, b"probe:zz-test", b"round-trip", None).unwrap();
+        let back = read_value("live-kv", &p, 0, b"probe:zz-test", 0, VALUE_LIMIT).unwrap();
+        assert_eq!(back.rows[0].value, b"round-trip".to_vec());
+        let n = delete_keys("live-kv", &p, 0, &[b"probe:zz-test".to_vec()]).unwrap();
+        assert_eq!(n, 1, "删除应回报影响 1 键");
     }
 }

@@ -1,4 +1,4 @@
-﻿//! 表数据导出（迁移自 Flutter `lib/data/db_export.dart` 的「导出表」路径）。
+//! 表数据导出（迁移自 Flutter `lib/data/db_export.dart` 的「导出表」路径）。
 //!
 //! 与 `export_format`（结果集导出，无 SQL 格式）的区别：
 //! - 这里多一个 **SQL** 格式：按批生成 `INSERT INTO ... VALUES ...;`；
@@ -84,6 +84,14 @@ pub struct TableExportSettings {
     pub batch_rows: usize,
     /// 标识符是否用反引号（MySQL）
     pub is_mysql: bool,
+    /// SQL 语法（对齐 Navicat「使用完整 / 延伸插入语句」）。
+    pub sql_syntax: SqlSyntax,
+    /// SQL 导出是否用事务包裹（`BEGIN;` … `COMMIT;`）。
+    pub with_transaction: bool,
+    /// JSON 是否用「传统格式」外层 `{"RECORDS": [ ... ]}`。
+    pub json_legacy: bool,
+    /// XML 是否用「属性格式」`<RECORD 列名="值" />`。
+    pub xml_attrs: bool,
 }
 
 impl Default for TableExportSettings {
@@ -96,10 +104,14 @@ impl Default for TableExportSettings {
             with_header: true,
             bom: true,
             pretty_json: true,
-            quote_all: false,
-            batch_rows: 200,
-            is_mysql: true,
-        }
+    quote_all: false,
+    batch_rows: 200,
+    is_mysql: true,
+    sql_syntax: SqlSyntax::Batched,
+    with_transaction: false,
+    json_legacy: false,
+    xml_attrs: false,
+}
     }
 }
 
@@ -183,6 +195,107 @@ pub fn sql_insert<R: AsRef<[String]>>(
     Some(out)
 }
 
+/// SQL INSERT 语法变体（对齐 Navicat「使用完整 / 延伸插入语句」导出选项）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SqlSyntax {
+    /// 每行独立一条、带列名：`INSERT INTO t (col,..) VALUES (v,..);`（Navicat「完整插入」）。
+    Complete,
+    /// 一批一条、**不带列名**：`INSERT INTO t VALUES (..),(..);`（Navicat「延伸插入」）。
+    Extended,
+    /// 一批一条、带列名、VALUES 换行多行——daroo 既有默认写法。
+    Batched,
+}
+
+impl SqlSyntax {
+    pub const ALL: [Self; 3] = [Self::Complete, Self::Extended, Self::Batched];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Complete => "完整插入",
+            Self::Extended => "延伸插入",
+            Self::Batched => "批量(带列名)",
+        }
+    }
+}
+
+/// 完整插入：单行 → `INSERT INTO t (cols) VALUES (vals);`（Navicat complete insert）。
+pub fn sql_insert_complete(
+    table: &str,
+    columns: &[String],
+    row: &[String],
+    is_mysql: bool,
+) -> Option<String> {
+    if columns.is_empty() {
+        return None;
+    }
+    let cols: Vec<String> = columns.iter().map(|c| quote_ident(c, is_mysql)).collect();
+    let vals: Vec<String> = row.iter().map(|c| sql_literal(c)).collect();
+    Some(format!(
+        "INSERT INTO {} ({}) VALUES ({});\n",
+        quote_ident(table, is_mysql),
+        cols.join(", "),
+        vals.join(", ")
+    ))
+}
+
+/// 延伸插入：一批 → 单条、不带列名 `INSERT INTO t VALUES (..),(..);`（Navicat extended insert）。
+pub fn sql_insert_extended<R: AsRef<[String]>>(
+    table: &str,
+    rows: &[R],
+    is_mysql: bool,
+) -> Option<String> {
+    if rows.is_empty() {
+        return None;
+    }
+    let mut out = format!("INSERT INTO {} VALUES\n", quote_ident(table, is_mysql));
+    for (i, row) in rows.iter().enumerate() {
+        let vals: Vec<String> = row.as_ref().iter().map(|c| sql_literal(c)).collect();
+        out.push_str(&format!("({})", vals.join(", ")));
+        out.push_str(if i + 1 == rows.len() { ";\n" } else { ",\n" });
+    }
+    Some(out)
+}
+
+/// 事务起始（MySQL 用 `START TRANSACTION`，其余用 `BEGIN`）。
+pub fn sql_txn_begin(is_mysql: bool) -> &'static str {
+    if is_mysql {
+        "START TRANSACTION;\n"
+    } else {
+        "BEGIN;\n"
+    }
+}
+
+/// 事务提交。
+pub fn sql_txn_commit() -> &'static str {
+    "COMMIT;\n"
+}
+
+/// 按语法把一批行编码成若干条 INSERT。`columns` 仅 Complete / Batched 用。
+fn emit_batch(
+    syntax: SqlSyntax,
+    table: &str,
+    columns: &[String],
+    rows: &[&[String]],
+    is_mysql: bool,
+) -> Option<String> {
+    match syntax {
+        SqlSyntax::Batched => sql_insert(table, columns, rows, is_mysql),
+        SqlSyntax::Extended => sql_insert_extended(table, rows, is_mysql),
+        SqlSyntax::Complete => {
+            let mut out = String::new();
+            for r in rows {
+                if let Some(sql) = sql_insert_complete(table, columns, r, is_mysql) {
+                    out.push_str(&sql);
+                }
+            }
+            if out.is_empty() {
+                None
+            } else {
+                Some(out)
+            }
+        }
+    }
+}
+
 /// 拉取一页行（空页 / None = 结束）。取数在后台线程按需调用，返回的
 /// `Arc` 行可以直接编码，不再深拷到一整张表的 `Vec<Vec<String>>`。
 pub type RowPage = Vec<crate::db_types::Row>;
@@ -215,6 +328,12 @@ pub fn export_table_stream(
 
     let result = (|| -> Result<(), ExportError> {
         if settings.format == TableFormat::Sql {
+            if settings.with_transaction {
+                let b = sql_txn_begin(settings.is_mysql);
+                out.write_all(b.as_bytes())
+                    .map_err(|e| ExportError::Io(e.to_string()))?;
+                written += b.len() as u64;
+            }
             let batch = settings.batch_rows.max(1);
             let mut pending: RowPage = Vec::with_capacity(batch);
             loop {
@@ -233,9 +352,13 @@ pub fn export_table_stream(
                     let chunk: RowPage = pending.drain(..batch).collect();
                     let slices: Vec<&[String]> =
                         chunk.iter().map(|r| r.as_slice()).collect();
-                    if let Some(sql) =
-                        sql_insert(&settings.table, columns, &slices, settings.is_mysql)
-                    {
+                    if let Some(sql) = emit_batch(
+                        settings.sql_syntax,
+                        &settings.table,
+                        columns,
+                        &slices,
+                        settings.is_mysql,
+                    ) {
                         out.write_all(sql.as_bytes())
                             .map_err(|e| ExportError::Io(e.to_string()))?;
                         written += sql.len() as u64;
@@ -245,13 +368,23 @@ pub fn export_table_stream(
             }
             if !pending.is_empty() {
                 let slices: Vec<&[String]> = pending.iter().map(|r| r.as_slice()).collect();
-                if let Some(sql) =
-                    sql_insert(&settings.table, columns, &slices, settings.is_mysql)
-                {
+                if let Some(sql) = emit_batch(
+                    settings.sql_syntax,
+                    &settings.table,
+                    columns,
+                    &slices,
+                    settings.is_mysql,
+                ) {
                     out.write_all(sql.as_bytes())
                         .map_err(|e| ExportError::Io(e.to_string()))?;
                     written += sql.len() as u64;
                 }
+            }
+            if settings.with_transaction {
+                let c = sql_txn_commit();
+                out.write_all(c.as_bytes())
+                    .map_err(|e| ExportError::Io(e.to_string()))?;
+                written += c.len() as u64;
             }
         } else {
             let mut enc = export_format::RowEncoder::new(
@@ -263,7 +396,9 @@ pub fn export_table_stream(
                 settings.quote_all,
                 settings.bom,
                 settings.pretty_json,
-            );
+            )
+            .with_json_legacy(settings.json_legacy)
+            .with_xml_attrs(settings.xml_attrs);
             let head = enc.start();
             out.write_all(head.as_bytes())
                 .map_err(|e| ExportError::Io(e.to_string()))?;
@@ -368,6 +503,96 @@ mod tests {
         );
         let pg = sql_insert("t", &cols, &rows, false).unwrap();
         assert!(pg.starts_with("INSERT INTO \"t\" (\"id\", \"name\") VALUES"));
+    }
+
+    #[test]
+    fn sql_insert_complete_is_per_row_with_columns() {
+        let cols = row(&["id", "name"]);
+        let r = row(&["1", "it's"]);
+        let sql = sql_insert_complete("t", &cols, &r, true).unwrap();
+        assert_eq!(sql, "INSERT INTO `t` (`id`, `name`) VALUES (1, 'it''s');\n");
+    }
+
+    #[test]
+    fn sql_insert_extended_drops_column_list() {
+        let rows = vec![row(&["1", "a"]), row(&["2", "NULL"])];
+        let sql = sql_insert_extended("t", &rows, true).unwrap();
+        assert_eq!(sql, "INSERT INTO `t` VALUES\n(1, 'a'),\n(2, NULL);\n");
+        let pg = sql_insert_extended("t", &rows, false).unwrap();
+        assert!(pg.starts_with("INSERT INTO \"t\" VALUES\n"));
+    }
+
+    #[test]
+    fn export_sql_wraps_transaction_and_extended_batch() {
+        let dir =
+            std::env::temp_dir().join(format!("daro-rs-export-tx-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.sql");
+        let cols = row(&["id", "name"]);
+        let arc = |v: Vec<String>| std::sync::Arc::new(v);
+        let rows: Vec<crate::db_types::Row> = vec![
+            arc(row(&["1", "a"])),
+            arc(row(&["2", "b"])),
+            arc(row(&["3", "c"])),
+        ];
+        let settings = TableExportSettings {
+            table: "t".into(),
+            path: path.display().to_string(),
+            format: TableFormat::Sql,
+            sql_syntax: SqlSyntax::Extended,
+            batch_rows: 2,
+            is_mysql: true,
+            with_transaction: true,
+            ..Default::default()
+        };
+        let out = export_table(&settings, &cols, &rows, &mut |_, _| {}, &AtomicBool::new(false))
+            .expect("导出应成功");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("START TRANSACTION;\n"));
+        assert!(text.ends_with("COMMIT;\n"));
+        // batch=2、3 行 → 两条延伸 INSERT；延伸语法不带列名清单。
+        assert_eq!(text.matches("INSERT INTO `t` VALUES\n").count(), 2);
+        assert!(!text.contains("(`id`"));
+        assert!(text.contains("(1, 'a'),\n(2, 'b');\n"));
+        assert!(text.contains("(3, 'c');\n"));
+        assert_eq!(out.rows, 3);
+        assert_eq!(out.bytes, text.len() as u64);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_sql_complete_per_row_and_pg_transaction() {
+        let dir =
+            std::env::temp_dir().join(format!("daro-rs-export-cpl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.sql");
+        let cols = row(&["id", "name"]);
+        let arc = |v: Vec<String>| std::sync::Arc::new(v);
+        let rows: Vec<crate::db_types::Row> =
+            vec![arc(row(&["1", "a"])), arc(row(&["2", "NULL"]))];
+        let settings = TableExportSettings {
+            table: "t".into(),
+            path: path.display().to_string(),
+            format: TableFormat::Sql,
+            sql_syntax: SqlSyntax::Complete,
+            batch_rows: 999,
+            is_mysql: false,
+            with_transaction: true,
+            ..Default::default()
+        };
+        export_table(&settings, &cols, &rows, &mut |_, _| {}, &AtomicBool::new(false))
+            .expect("导出应成功");
+        let text = std::fs::read_to_string(&path).unwrap();
+        // 非 MySQL 事务用 BEGIN。
+        assert!(text.starts_with("BEGIN;\n"));
+        // 完整插入：每行一条、带列名；batch_rows 不影响 Complete。
+        assert_eq!(
+            text.matches("INSERT INTO \"t\" (\"id\", \"name\") VALUES (").count(),
+            2
+        );
+        assert!(text.contains("VALUES (1, 'a');\n"));
+        assert!(text.contains("VALUES (2, NULL);\n"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

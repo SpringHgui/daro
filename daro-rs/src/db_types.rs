@@ -59,6 +59,9 @@ pub struct SelectPage {
     pub keys: Vec<RowKey>,
     /// 结果被行数上限截断（只用于查询页提示）
     pub truncated: bool,
+    /// 「获取时间」：把结果行从服务端取回并物化到内存的耗时（毫秒）。驱动没做
+    /// 执行 / 取数分时填 `0`，UI 据此显示「—」而非用总耗时冒充。
+    pub fetch_ms: u128,
 }
 
 impl SelectPage {
@@ -72,6 +75,7 @@ impl SelectPage {
             rows: Vec::new(),
             keys: Vec::new(),
             truncated: false,
+            fetch_ms: 0,
         }
     }
 }

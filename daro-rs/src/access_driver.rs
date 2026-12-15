@@ -342,6 +342,7 @@ fn page_of(lay: &Layout, rows: Vec<Vec<Value>>) -> SelectPage {
         out_rows.push(row);
     }
     SelectPage {
+        fetch_ms: 0,
         columns: lay.cols.clone(),
         rows: out_rows,
         keys,

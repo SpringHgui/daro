@@ -656,6 +656,8 @@ fn fetch_rows_impl(
     let mut rows = Vec::new();
     let mut keys: Vec<RowKey> = Vec::new();
     let mut truncated = false;
+    // 获取时间：从开始取行到全部物化到内存（prepare / 取列形在前，不计入）。
+    let fetch_start = Instant::now();
     let mut rows_iter = stmt.query([]).map_err(|e| e.to_string())?;
     while let Some(r) = rows_iter.next().map_err(|e| e.to_string())? {
         if max_rows.is_some_and(|n| rows.len() >= n) {
@@ -678,10 +680,12 @@ fn fetch_rows_impl(
         }
         rows.push(row);
     }
+    let fetch_ms = fetch_start.elapsed().as_millis();
     if !first_col_is_rowid {
         keys = vec![Vec::new(); rows.len()];
     }
     Ok(SelectPage {
+        fetch_ms,
         columns,
         rows,
         keys,
@@ -944,6 +948,28 @@ mod tests {
     /// 测试用行身份：单元素 rowid 文本（与 select_table 带回的形态一致）。
     fn k(id: i64) -> RowKey {
         vec![id.to_string()]
+    }
+
+    /// 「获取时间」真实分时：SQLite 在 fetch_rows_impl 里单独给取行计时。
+    /// 5 万行渲染必然 > 1ms，据此证明 fetch_ms 是被真实测量而非恒为 0。
+    #[test]
+    fn select_page_reports_real_fetch_ms() {
+        let _g = setup();
+        with_raw(K, |raw| {
+            raw.execute_batch(
+                r#"INSERT INTO member(id, name)
+                   WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i < 50000)
+                   SELECT i + 100000, 'r' || i FROM s;"#,
+            )
+            .unwrap();
+        });
+        let page = select_sql(K, "SELECT id, name FROM member", usize::MAX).unwrap();
+        assert!(page.rows.len() >= 50000, "应取回 5 万行，实际 {}", page.rows.len());
+        assert!(
+            page.fetch_ms >= 1,
+            "取 5 万行必有可测耗时，fetch_ms={}",
+            page.fetch_ms
+        );
     }
 
     #[test]

@@ -1,4 +1,4 @@
-﻿//! 导出连接为`.ncx` 兼容格式（迁移自 Flutter 版
+//! 导出连接为`.ncx` 兼容格式（迁移自 Flutter 版
 //! `lib/widgets/ncx_export_dialog.dart`）。
 //!
 //! 口径照 Flutter 版：

@@ -698,6 +698,7 @@ fn page_from_messages(
         rows.push(row);
     }
     SelectPage {
+        fetch_ms: 0,
         columns,
         rows,
         keys,
