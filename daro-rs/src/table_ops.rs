@@ -57,12 +57,23 @@ impl TableOp {
     /// not be altered`，PG 要 `ALTER VIEW`、MySQL 能不能用 `RENAME TABLE` 没有
     /// 实测样本），重建视图体的链路还没做——三项一起挡在菜单外，不摆点了报错
     /// 的入口。
-    pub fn applies_to(self, kind: ObjKind) -> bool {
+    /// 这一项在该类对象、该引擎上到底做不做得了：视图没有自己的数据本体，清空 /
+    /// 截断无从谈起；改名按引擎判定——MySQL 的 `RENAME TABLE`、PostgreSQL 的
+    /// `ALTER TABLE … RENAME TO` 对视图同样生效，SQLite 实测直接回 `view … may not
+    /// be altered`，SQL Server 这条通路未生成 `sp_rename`，二者留灰，不摆点了报错
+    /// 的入口。清空 / 截断三项始终只在表上可达。
+    pub fn applies_to(self, kind: ObjKind, db: DbKind) -> bool {
         match self {
             TableOp::Drop => true,
-            // 实体化视图有自己的物化本体，可整块删除与改名；逐行清空 / 截断不适用。
-            TableOp::Rename => matches!(kind, ObjKind::Table | ObjKind::MaterializedView),
             TableOp::Clear | TableOp::Truncate => matches!(kind, ObjKind::Table),
+            TableOp::Rename => match kind {
+                ObjKind::Table => true,
+                ObjKind::View => {
+                    matches!(db, DbKind::MySql | DbKind::MariaDb | DbKind::PostgreSql)
+                }
+                // 实体化视图仅 PostgreSQL 有该分类
+                ObjKind::MaterializedView => db == DbKind::PostgreSql,
+            },
         }
     }
 
@@ -213,11 +224,15 @@ mod tests {
             r#"DROP VIEW "main"."v_orders""#
         );
         // 视图没有数据本体：清空 / 截断在视图上不可达，菜单据此置灰
-        assert!(!TableOp::Clear.applies_to(ObjKind::View));
-        assert!(!TableOp::Truncate.applies_to(ObjKind::View));
-        // 视图改名要重建视图体，各家语法没有实测样本 → 一并置灰
-        assert!(!TableOp::Rename.applies_to(ObjKind::View));
-        assert!(TableOp::Drop.applies_to(ObjKind::View));
+        assert!(!TableOp::Clear.applies_to(ObjKind::View, DbKind::MySql));
+        assert!(!TableOp::Truncate.applies_to(ObjKind::View, DbKind::PostgreSql));
+        // 视图改名按引擎：MySQL / MariaDB / PostgreSQL 放开，SQLite 与 SQL Server 留灰
+        assert!(TableOp::Rename.applies_to(ObjKind::View, DbKind::MySql));
+        assert!(TableOp::Rename.applies_to(ObjKind::View, DbKind::MariaDb));
+        assert!(TableOp::Rename.applies_to(ObjKind::View, DbKind::PostgreSql));
+        assert!(!TableOp::Rename.applies_to(ObjKind::View, DbKind::SQLite));
+        assert!(!TableOp::Rename.applies_to(ObjKind::View, DbKind::SqlServer));
+        assert!(TableOp::Drop.applies_to(ObjKind::View, DbKind::SQLite));
         // 文案跟着对象类型走
         assert_eq!(TableOp::Drop.label(ObjKind::View), "删除视图");
         assert!(TableOp::Drop
@@ -266,10 +281,10 @@ mod tests {
             r#"ALTER MATERIALIZED VIEW "crm"."mv_orders" RENAME TO "mv_new""#
         );
         // 门控：删除 / 改名可达；清空 / 截断不适用（无逐行 / 复位自增语义）
-        assert!(TableOp::Drop.applies_to(ObjKind::MaterializedView));
-        assert!(TableOp::Rename.applies_to(ObjKind::MaterializedView));
-        assert!(!TableOp::Clear.applies_to(ObjKind::MaterializedView));
-        assert!(!TableOp::Truncate.applies_to(ObjKind::MaterializedView));
+        assert!(TableOp::Drop.applies_to(ObjKind::MaterializedView, DbKind::PostgreSql));
+        assert!(TableOp::Rename.applies_to(ObjKind::MaterializedView, DbKind::PostgreSql));
+        assert!(!TableOp::Clear.applies_to(ObjKind::MaterializedView, DbKind::PostgreSql));
+        assert!(!TableOp::Truncate.applies_to(ObjKind::MaterializedView, DbKind::PostgreSql));
         // 文案与名词跟着走
         assert_eq!(ObjKind::from_cat(2), Some(ObjKind::MaterializedView));
         assert_eq!(TableOp::Drop.label(ObjKind::MaterializedView), "删除实体化视图");

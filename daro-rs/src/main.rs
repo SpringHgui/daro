@@ -12311,12 +12311,12 @@ impl DaroApp {
         let Some(kind) = table_ops::ObjKind::from_cat(cat) else {
             return false;
         };
-        op.applies_to(kind)
-            && self
-                .conns
-                .iter()
-                .find(|c| c.name == conn)
-                .is_some_and(|c| backend::is_real_conn(c) && !backend::is_read_only(c.kind))
+        let Some(conn) = self.conns.iter().find(|c| c.name == conn) else {
+            return false;
+        };
+        op.applies_to(kind, conn.kind)
+            && backend::is_real_conn(conn)
+            && !backend::is_read_only(conn.kind)
     }
 
     /// 把「哪个对象的哪种操作」解析成一条真库 DDL。改名时新名空着或和原名
@@ -12329,10 +12329,10 @@ impl DaroApp {
     ) -> Option<TableOpJob> {
         let (conn_name, db, schema, cat, table) = self.object_ref(act)?;
         let kind = table_ops::ObjKind::from_cat(cat)?;
-        if !op.applies_to(kind) {
+        let conn = self.conns.iter().find(|c| c.name == conn_name)?;
+        if !op.applies_to(kind, conn.kind) {
             return None;
         }
-        let conn = self.conns.iter().find(|c| c.name == conn_name)?;
         if !backend::is_real_conn(conn) || backend::is_read_only(conn.kind) {
             return None;
         }
