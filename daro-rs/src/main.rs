@@ -51724,10 +51724,18 @@ fn cat_menu(
         menu = menu.item(mi("粘贴").disabled(true));
     }
     if k == 4 {
+        // 「打开外部查询」：选一个本地 .sql，载入本连接的新查询页（复用文件菜单
+        // 的同一条真通路）。
+        let me_ext = me.clone();
+        // 「打开所在文件夹」暂留灰：daro 的已存查询集中在单个全局 queries.json，
+        // 没有"本节点专属查询文件夹"可定位，弹 data_dir 会误导（按房子规矩不放
+        // 假入口）。将来若改成一连接一目录再接。
         menu = menu
             .separator()
             .item(todo_item("打开所在的文件夹..."))
-            .item(todo_item("打开外部查询..."));
+            .item(mi("打开外部查询...").on_click(move |_, window, cx| {
+                me_ext.update(cx, |app, cx| app.open_sql_file_in_editor(window, cx));
+            }));
     }
     menu.separator().item(refresh_item(me.clone(), RefreshTarget::Cat(c, d, s, k)))
 }
