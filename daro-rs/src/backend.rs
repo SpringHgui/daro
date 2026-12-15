@@ -1481,6 +1481,57 @@ impl Target {
         }
     }
 
+    /// 新建模式（DDL：`CREATE SCHEMA`），落点由构造 Target 时的库名决定。
+    /// 仅 PostgreSQL / SQL Server 有独立模式层；MySQL 的一个库即一个模式（请
+    /// 新建数据库），其余如实报错、不放假入口。`IF NOT EXISTS` 不加——重名让
+    /// 服务端原样报错，回执更可信。
+    pub fn create_schema(&self, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("模式名不能为空".to_string());
+        }
+        let q = self.quote(name);
+        match self {
+            Target::Pg { .. } => pg_exec(&self.keyed(), &format!("CREATE SCHEMA {q}")),
+            Target::SqlServer { conn, .. } => {
+                sqlserver_driver::execute_stmt(conn, &format!("CREATE SCHEMA {q}"), 0).map(|_| ())
+            }
+            Target::MySql { .. } | Target::ClickHouse { .. } => Err(
+                "该引擎没有独立的模式层（MySQL 的一个库即一个模式，请新建数据库）".to_string(),
+            ),
+            Target::Sqlite { .. } | Target::Access { .. } | Target::Mongo { .. } => {
+                Err("该连接类型没有独立的模式层".to_string())
+            }
+            Target::Snowflake { .. } => Err(snowflake_driver::WRITE_DENIED.to_string()),
+            Target::Oracle { .. } => Err(
+                "Oracle 的模式就是用户，新建模式请到用户管理里创建用户".to_string(),
+            ),
+        }
+    }
+
+    /// 重命名模式（DDL：`ALTER SCHEMA … RENAME TO`）。仅 PostgreSQL 支持——
+    /// SQL Server 没有改模式名的语法（只能新建 + 迁移对象），如实报错、留灰。
+    pub fn rename_schema(&self, old: &str, new: &str) -> Result<(), String> {
+        let new = new.trim();
+        if new.is_empty() {
+            return Err("模式名不能为空".to_string());
+        }
+        if Self::is_system_schema(old) {
+            return Err("系统模式不可重命名".to_string());
+        }
+        let oq = self.quote(old);
+        let nq = self.quote(new);
+        match self {
+            Target::Pg { .. } => {
+                pg_exec(&self.keyed(), &format!("ALTER SCHEMA {oq} RENAME TO {nq}"))
+            }
+            Target::SqlServer { .. } => Err(
+                "SQL Server 不支持重命名模式（需新建模式并迁移对象）".to_string(),
+            ),
+            _ => Err("该连接类型没有可重命名的独立模式层".to_string()),
+        }
+    }
+
     /// 数据库扩展清单（仅 PostgreSQL 有意义）：已安装 + 可安装两份，按名字升序。
     pub fn list_extensions(&self) -> Result<ExtensionLists, String> {
         match self {
@@ -1958,6 +2009,39 @@ mod tests_db_edit {
     fn db_edit_defaults_all_none() {
         let e = DbEdit::default();
         assert!(e.name.is_none() && e.charset.is_none() && e.allow_conn.is_none());
+    }
+
+    fn pg_target() -> Target {
+        let conn = Connection::new("sch", DbKind::PostgreSql, "h", 5432, "shop", "u", "p", "", true);
+        Target::of(&conn, "shop", "").expect("PG 落点")
+    }
+
+    #[test]
+    fn schema_guards_fire_before_touching_driver() {
+        let tg = pg_target();
+        // 空模式名：在连库前就挡下
+        assert!(tg.create_schema("").is_err());
+        assert!(tg.create_schema("   ").is_err());
+        // 重命名：新名为空、或旧名是系统模式，都在发 DDL 前挡下
+        assert!(tg.rename_schema("public", "").is_err());
+        assert!(tg.rename_schema("public", "x").is_err());
+    }
+
+    #[test]
+    fn sqlserver_rename_schema_is_refused() {
+        let conn = Connection::new("sch", DbKind::SqlServer, "h", 1433, "shop", "u", "p", "", true);
+        let tg = Target::of(&conn, "shop", "").expect("SQL Server 落点");
+        // SQL Server 无 ALTER SCHEMA RENAME：非系统模式也应明确报错
+        // （菜单层已置灰，这里再挡一道）
+        assert!(tg.rename_schema("sales", "other").is_err());
+    }
+
+    #[test]
+    fn mysql_create_schema_is_refused() {
+        let conn = Connection::new("sch", DbKind::MySql, "h", 3306, "shop", "u", "p", "", true);
+        let tg = Target::of(&conn, "shop", "").expect("MySQL 落点");
+        // MySQL 一个库即一个模式：新建模式应报错引导去建库
+        assert!(tg.create_schema("x").is_err());
     }
 }
 

@@ -10898,6 +10898,145 @@ impl DaroApp {
         }
     }
 
+    /// 右键「新建模式…」：弹名称框，后台跑 `CREATE SCHEMA`（绑到该库的 Target），
+    /// 成功就失效并重排该库的模式清单，让新模式立即进树。
+    pub(crate) fn create_schema_action(
+        &mut self,
+        c: usize,
+        d: usize,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let Some(conn) = self.conns.get(c).cloned() else {
+            return;
+        };
+        let Some(db) = catalog::databases(&conn).get(d).copied().map(String::from) else {
+            return;
+        };
+        let Some(target) = backend::Target::of(&conn, &db, "") else {
+            open_notice(
+                self.dark,
+                "新建模式",
+                "演示连接或未接入真库的连接不支持新建模式".to_string(),
+                cx,
+            );
+            return;
+        };
+        let ent = cx.entity().downgrade();
+        let dark = self.dark;
+        let conn_name = conn.name.clone();
+        cx.spawn(async move |_, cx| {
+            let for_task = name.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { target.create_schema(&for_task) })
+                .await;
+            if let Some(e) = ent.upgrade() {
+                e.update(cx, |app, cx| {
+                    app.after_create_schema(&conn_name, &db, &name, res, dark, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// 「新建模式」回执：成功刷新模式清单 + 提示，失败弹错误。
+    fn after_create_schema(
+        &mut self,
+        conn_name: &str,
+        db: &str,
+        name: &str,
+        res: Result<(), String>,
+        dark: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match res {
+            Ok(()) => {
+                catalog::invalidate();
+                if let Some(conn) = self.conns.iter().find(|c| c.name == conn_name) {
+                    let _ = catalog::schemas(conn, db);
+                }
+                cx.notify();
+                open_notice(dark, "新建模式", format!("已创建模式「{name}」"), cx);
+            }
+            Err(e) => {
+                open_confirm(cx.entity(), dark, "新建模式失败", e, |_| {}, cx);
+            }
+        }
+    }
+
+    /// 右键「编辑模式…」：改名（仅 PostgreSQL 支持），后台 `ALTER SCHEMA … RENAME TO`。
+    pub(crate) fn rename_schema_action(
+        &mut self,
+        c: usize,
+        d: usize,
+        old: String,
+        new: String,
+        cx: &mut Context<Self>,
+    ) {
+        let new = new.trim().to_string();
+        if new.is_empty() || new == old {
+            return;
+        }
+        let Some(conn) = self.conns.get(c).cloned() else {
+            return;
+        };
+        let Some(db) = catalog::databases(&conn).get(d).copied().map(String::from) else {
+            return;
+        };
+        let Some(target) = backend::Target::of(&conn, &db, "") else {
+            return;
+        };
+        let ent = cx.entity().downgrade();
+        let dark = self.dark;
+        let conn_name = conn.name.clone();
+        cx.spawn(async move |_, cx| {
+            // 任务闭包按值 move 进 old/new 才能送进后台，原串留给回执，先克隆。
+            let (old_t, new_t) = (old.clone(), new.clone());
+            let res = cx
+                .background_executor()
+                .spawn(async move { target.rename_schema(&old_t, &new_t) })
+                .await;
+            if let Some(e) = ent.upgrade() {
+                e.update(cx, |app, cx| {
+                    app.after_rename_schema(&conn_name, &db, &old, &new, res, dark, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// 改名回执：成功清掉旧模式名的树标记、重排模式清单；失败弹错误。
+    fn after_rename_schema(
+        &mut self,
+        conn_name: &str,
+        db: &str,
+        old: &str,
+        new: &str,
+        res: Result<(), String>,
+        dark: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match res {
+            Ok(()) => {
+                catalog::invalidate();
+                if let Some(conn) = self.conns.iter().find(|c| c.name == conn_name) {
+                    let _ = catalog::schemas(conn, db);
+                    self.visited_dbs.remove(&node_key(&node_key(&conn.name, db), old));
+                }
+                cx.notify();
+                open_notice(dark, "编辑模式", format!("已重命名模式为「{new}」"), cx);
+            }
+            Err(e) => {
+                open_confirm(cx.entity(), dark, "重命名模式失败", e, |_| {}, cx);
+            }
+        }
+    }
+
     /// 右键「编辑数据库」：后台读回当前库属性 + 候选，再开编辑对话框。
     /// 演示连接 / 没有真驱动落点的连接直接开只读说明框，不空跑。
     pub(crate) fn open_edit_database(&mut self, c: usize, d: usize, cx: &mut Context<Self>) {
@@ -51029,9 +51168,57 @@ fn schema_menu(
         }),
     );
     menu = menu.separator();
+    let (is_pg, is_mssql) = match me.read(cx).conns.get(c) {
+        Some(k) => (
+            matches!(k.kind, mock::DbKind::PostgreSql),
+            matches!(k.kind, mock::DbKind::SqlServer),
+        ),
+        None => (false, false),
+    };
     menu = menu
-        .item(todo_item("编辑模式..."))
-        .item(todo_item("新建模式..."))
+        // 编辑（重命名）模式：仅 PostgreSQL 有 ALTER SCHEMA … RENAME TO；SQL Server
+        // 无改名语法，保持置灰（不留点了报错的入口）
+        .item(
+            mi("编辑模式...")
+                .disabled(!schema_ok || schema_name.is_none() || !is_pg)
+                .on_click({
+                    let target = me.clone();
+                    move |_, _, cx| {
+                        let Some(old) = schema_name else { return };
+                        let dark = target.read(cx).dark;
+                        let old = old.to_string();
+                        open_text_prompt(
+                            target.clone(),
+                            dark,
+                            "重命名模式",
+                            "新模式名",
+                            old.clone(),
+                            move |app, cx, new| app.rename_schema_action(c, d, old.clone(), new, cx),
+                            cx,
+                        );
+                    }
+                }),
+        )
+        // 新建模式：PG / SQL Server 支持，其余无独立模式层 → 置灰
+        .item(
+            mi("新建模式...")
+                .disabled(!schema_ok || !(is_pg || is_mssql))
+                .on_click({
+                    let target = me.clone();
+                    move |_, _, cx| {
+                        let dark = target.read(cx).dark;
+                        open_text_prompt(
+                            target.clone(),
+                            dark,
+                            "新建模式",
+                            "模式名称",
+                            String::new(),
+                            move |app, cx, name| app.create_schema_action(c, d, name, cx),
+                            cx,
+                        );
+                    }
+                }),
+        )
         // 实测：public 的「删除模式」是灰的（系统模式不可删）；无模式层引擎同灰
         .item(mi("删除模式")
             .disabled(
@@ -64560,6 +64747,17 @@ mod tree_menu_tests {
     use gpui_kit::test::TestWindowExt;
 
     use core::prelude::v1::test;
+
+    /// 演示连接点「新建模式」→ 走真入口后应给一个反馈窗口（Target 取不到 →
+    /// 「不支持新建模式」提示），证明菜单项已从占位接成实链路。
+    #[gpui_kit::test]
+    fn schema_create_action_opens_feedback_window(cx: &mut TestAppContext) {
+        isolate_store("schcreate");
+        let (_handle, app) = open_app(cx);
+        let before = cx.windows().len();
+        app.update(cx, |a, cx| a.create_schema_action(0, 0, "new_sch".into(), cx));
+        assert!(cx.windows().len() > before, "新建模式接线应弹出反馈窗口");
+    }
 
     /// 「编辑数据库」不再是灰态占位：演示连接点它会开出一个只读「数据库信息」框
     /// （窗口数 +1），证明菜单项已接真入口、走对话框路径。
