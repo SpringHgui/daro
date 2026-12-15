@@ -59,18 +59,21 @@ impl TableOp {
     /// 的入口。
     /// 这一项在该类对象、该引擎上到底做不做得了：视图没有自己的数据本体，清空 /
     /// 截断无从谈起；改名按引擎判定——MySQL 的 `RENAME TABLE`、PostgreSQL 的
-    /// `ALTER TABLE … RENAME TO` 对视图同样生效，SQLite 实测直接回 `view … may not
-    /// be altered`，SQL Server 这条通路未生成 `sp_rename`，二者留灰，不摆点了报错
-    /// 的入口。清空 / 截断三项始终只在表上可达。
+    /// `ALTER TABLE … RENAME TO` 对视图同样生效，SQL Server 走 `sp_rename`；SQLite
+    /// 实测直接回 `view … may not be altered`，仍置灰。不摆点了报错的入口。
+    /// 清空 / 截断三项始终只在表上可达。
     pub fn applies_to(self, kind: ObjKind, db: DbKind) -> bool {
         match self {
             TableOp::Drop => true,
             TableOp::Clear | TableOp::Truncate => matches!(kind, ObjKind::Table),
             TableOp::Rename => match kind {
                 ObjKind::Table => true,
-                ObjKind::View => {
-                    matches!(db, DbKind::MySql | DbKind::MariaDb | DbKind::PostgreSql)
-                }
+                // 视图改名：MySQL 的 RENAME TABLE、PostgreSQL 的 ALTER TABLE 对视图
+                // 生效，SQL Server 走 sp_rename；SQLite 实测拒绝改视图名 → 仍置灰
+                ObjKind::View => matches!(
+                    db,
+                    DbKind::MySql | DbKind::MariaDb | DbKind::PostgreSql | DbKind::SqlServer
+                ),
                 // 实体化视图仅 PostgreSQL 有该分类
                 ObjKind::MaterializedView => db == DbKind::PostgreSql,
             },
@@ -150,10 +153,29 @@ pub fn statement(tg: &Target, op: TableOp, table: &str, new_name: &str, kind: Ob
             match tg.kind() {
                 // MySQL 的 RENAME TABLE 两侧都要带库名，否则可能落到连接默认的库里
                 DbKind::MySql | DbKind::MariaDb => format!("RENAME TABLE {name} TO {}{to}", tg.qualified_prefix()),
+                // SQL Server 没有 ALTER TABLE … RENAME：表 / 视图统一走存储过程
+                // sp_rename，对象名按当前库的 `schema.name` 字符串字面量给（不加方
+                // 括号、不带库名），新名只给对象本身、不带 schema
+                DbKind::SqlServer => {
+                    let schema = {
+                        let s = tg.space();
+                        if s.trim().is_empty() { "dbo".to_string() } else { s.to_string() }
+                    };
+                    format!(
+                        "EXEC sp_rename '{schema}.{obj}', '{new}', 'OBJECT'",
+                        obj = sql_lit(table),
+                        new = sql_lit(new_name),
+                    )
+                }
                 _ => format!("ALTER TABLE {name} RENAME TO {to}"),
             }
         }
     }
+}
+
+/// SQL Server 存储过程参数字符串字面量：单引号包裹，内部 `'` 双写。
+fn sql_lit(s: &str) -> String {
+    s.replace('\'', "''")
 }
 
 #[cfg(test)]
@@ -226,12 +248,12 @@ mod tests {
         // 视图没有数据本体：清空 / 截断在视图上不可达，菜单据此置灰
         assert!(!TableOp::Clear.applies_to(ObjKind::View, DbKind::MySql));
         assert!(!TableOp::Truncate.applies_to(ObjKind::View, DbKind::PostgreSql));
-        // 视图改名按引擎：MySQL / MariaDB / PostgreSQL 放开，SQLite 与 SQL Server 留灰
+        // 视图改名按引擎：MySQL / MariaDB / PostgreSQL / SQL Server 放开，SQLite 留灰
         assert!(TableOp::Rename.applies_to(ObjKind::View, DbKind::MySql));
         assert!(TableOp::Rename.applies_to(ObjKind::View, DbKind::MariaDb));
         assert!(TableOp::Rename.applies_to(ObjKind::View, DbKind::PostgreSql));
+        assert!(TableOp::Rename.applies_to(ObjKind::View, DbKind::SqlServer));
         assert!(!TableOp::Rename.applies_to(ObjKind::View, DbKind::SQLite));
-        assert!(!TableOp::Rename.applies_to(ObjKind::View, DbKind::SqlServer));
         assert!(TableOp::Drop.applies_to(ObjKind::View, DbKind::SQLite));
         // 文案跟着对象类型走
         assert_eq!(TableOp::Drop.label(ObjKind::View), "删除视图");
@@ -295,6 +317,35 @@ mod tests {
         assert!(TableOp::Drop
             .confirm_text("mv_orders", ObjKind::MaterializedView)
             .contains("实体化视图"));
+    }
+
+    #[test]
+    fn sqlserver_rename_uses_sp_rename_for_table_and_view() {
+        // SQL Server 无 ALTER TABLE … RENAME：表 / 视图都走 sp_rename，对象名给
+        // 当前库的 `schema.name` 字符串字面量，新名只给对象本身
+        let mssql = target(DbKind::SqlServer, "shop", "dbo");
+        assert_eq!(
+            statement(&mssql, TableOp::Rename, "orders", "orders_new", ObjKind::Table),
+            "EXEC sp_rename 'dbo.orders', 'orders_new', 'OBJECT'"
+        );
+        assert_eq!(
+            statement(&mssql, TableOp::Rename, "v_a", "v_b", ObjKind::View),
+            "EXEC sp_rename 'dbo.v_a', 'v_b', 'OBJECT'"
+        );
+        // 非 dbo 模式带进对象名字符串
+        let mssql2 = target(DbKind::SqlServer, "shop", "sales");
+        assert_eq!(
+            statement(&mssql2, TableOp::Rename, "v", "v2", ObjKind::View),
+            "EXEC sp_rename 'sales.v', 'v2', 'OBJECT'"
+        );
+        // 名字含单引号要在字符串字面量里双写，否则能提前闭合注入
+        assert_eq!(
+            statement(&mssql, TableOp::Rename, "o'Brien", "x", ObjKind::Table),
+            "EXEC sp_rename 'dbo.o''Brien', 'x', 'OBJECT'"
+        );
+        // 表 / 视图在 SQL Server 上都可改名
+        assert!(TableOp::Rename.applies_to(ObjKind::Table, DbKind::SqlServer));
+        assert!(TableOp::Rename.applies_to(ObjKind::View, DbKind::SqlServer));
     }
 
     #[test]
