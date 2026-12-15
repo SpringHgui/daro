@@ -234,6 +234,49 @@ pub fn maint_db_statement(tg: &Target, m: Maint) -> Option<String> {
     }
 }
 
+/// 真空数据库的六个变体（仅 PostgreSQL 有 VACUUM，菜单也只在 PG 出现）。选项用
+/// 现代括号语法（`VACUUM (FULL, ANALYZE)`），不带表名＝整库。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Vac {
+    Plain,
+    Analyze,
+    Full,
+    FullAnalyze,
+    Freeze,
+    FreezeAnalyze,
+}
+
+impl Vac {
+    pub fn label(self) -> &'static str {
+        match self {
+            Vac::Plain => "真空",
+            Vac::Analyze => "真空分析",
+            Vac::Full => "完全真空",
+            Vac::FullAnalyze => "完全真空分析",
+            Vac::Freeze => "真空冻结",
+            Vac::FreezeAnalyze => "真空冻结分析",
+        }
+    }
+    fn options(self) -> &'static str {
+        match self {
+            Vac::Plain => "",
+            Vac::Analyze => " (ANALYZE)",
+            Vac::Full => " (FULL)",
+            Vac::FullAnalyze => " (FULL, ANALYZE)",
+            Vac::Freeze => " (FREEZE)",
+            Vac::FreezeAnalyze => " (FREEZE, ANALYZE)",
+        }
+    }
+}
+
+/// 库级 VACUUM 语句；仅 PostgreSQL。
+pub fn vacuum_db_statement(tg: &Target, v: Vac) -> Option<String> {
+    match tg.kind() {
+        DbKind::PostgreSql => Some(format!("VACUUM{};", v.options())),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,6 +345,27 @@ mod tests {
             maint_db_statement(&target(DbKind::SqlServer, "shop", "dbo"), Maint::Reindex),
             None
         );
+    }
+
+    #[test]
+    fn vacuum_db_statements_are_pg_only() {
+        let pg = target(DbKind::PostgreSql, "shop", "crm");
+        assert_eq!(vacuum_db_statement(&pg, Vac::Plain), Some("VACUUM;".to_string()));
+        assert_eq!(
+            vacuum_db_statement(&pg, Vac::FullAnalyze),
+            Some("VACUUM (FULL, ANALYZE);".to_string())
+        );
+        assert_eq!(
+            vacuum_db_statement(&pg, Vac::Freeze),
+            Some("VACUUM (FREEZE);".to_string())
+        );
+        // 仅 PG：其它引擎一律 None（菜单置灰）
+        assert_eq!(
+            vacuum_db_statement(&target(DbKind::MySql, "shop", ""), Vac::Plain),
+            None
+        );
+        // 文案与六个变体一一对应
+        assert_eq!(Vac::FullAnalyze.label(), "完全真空分析");
     }
 
     #[test]

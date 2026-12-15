@@ -12645,6 +12645,59 @@ impl DaroApp {
         .detach();
     }
 
+    /// 库级真空能不能真点：真实可写连接 + PG（VACUUM 仅 PG）。
+    fn vac_db_available(&self, c: usize, d: usize, v: table_ops::Vac) -> bool {
+        let Some(conn) = self.conns.get(c) else {
+            return false;
+        };
+        if !backend::is_real_conn(conn) || backend::is_read_only(conn.kind) {
+            return false;
+        }
+        let Some(db) = catalog::databases(conn).get(d).copied() else {
+            return false;
+        };
+        backend::Target::of(conn, db, "")
+            .is_some_and(|tg| table_ops::vacuum_db_statement(&tg, v).is_some())
+    }
+
+    /// 执行一条库级 VACUUM：完成 / 失败回执。VACUUM 不进事务，走驱动 autocommit。
+    fn ask_vacuum_db(
+        &mut self,
+        c: usize,
+        d: usize,
+        v: table_ops::Vac,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conn) = self.conns.get(c).cloned() else {
+            return;
+        };
+        let Some(db) = catalog::databases(&conn).get(d).copied().map(String::from) else {
+            return;
+        };
+        let Some(tg) = backend::Target::of(&conn, &db, "") else {
+            return;
+        };
+        let Some(stmt) = table_ops::vacuum_db_statement(&tg, v) else {
+            return;
+        };
+        let ent = cx.entity().downgrade();
+        let dark = self.dark;
+        cx.spawn(async move |_, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { tg.execute(&stmt, 1) })
+                .await;
+            if let Some(e) = ent.upgrade() {
+                e.update(cx, |app, cx| match res {
+                    Ok(_) => open_notice(dark, "维护", format!("已完成：{label}「{db}」"), cx),
+                    Err(err) => open_confirm(cx.entity(), dark, "维护失败", err, |_| {}, cx),
+                });
+            }
+        })
+        .detach();
+    }
+
     /// 例程菜单能不能真点：演示连接 / 没接驱动的引擎不给假入口；
     /// 删除还要求引擎可写（Snowflake / ClickHouse 只能看）。
     fn routine_op_available(&self, act: Act, write: bool) -> bool {
@@ -48968,6 +49021,24 @@ fn maint_db_item(
     })
 }
 
+/// 库级真空项：仅 PG 且连接可写时真点，否则置灰。
+fn vac_db_item(
+    me: &Entity<DaroApp>,
+    c: usize,
+    d: usize,
+    v: table_ops::Vac,
+    label: &'static str,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenuItem {
+    if !me.read(cx).vac_db_available(c, d, v) {
+        return todo_item(label);
+    }
+    let target = me.clone();
+    mi(label).on_click(move |_, _, cx| {
+        target.update(cx, |app, cx| app.ask_vacuum_db(c, d, v, label, cx));
+    })
+}
+
 /// 函数对象的「删除 / 运行」：真连接且有目录通路才可点；只读引擎的运行仍
 /// 可点（SQL 查询页是真实链路），删除保持灰。
 fn routine_op_item(
@@ -51256,13 +51327,16 @@ fn db_menu(
                     "分析数据库",
                     cx,
                 ))
-                .submenu("真空数据库", window, cx, |v, _, _| {
-                    v.item(todo_item("真空"))
-                        .item(todo_item("真空分析"))
-                        .item(todo_item("完全真空"))
-                        .item(todo_item("完全真空分析"))
-                        .item(todo_item("真空冻结"))
-                        .item(todo_item("真空冻结分析"))
+                .submenu("真空数据库", window, cx, {
+                    let me_v = me_m.clone();
+                    move |v, _, cx| {
+                        v.item(vac_db_item(&me_v, c, d, table_ops::Vac::Plain, "真空", cx))
+                            .item(vac_db_item(&me_v, c, d, table_ops::Vac::Analyze, "真空分析", cx))
+                            .item(vac_db_item(&me_v, c, d, table_ops::Vac::Full, "完全真空", cx))
+                            .item(vac_db_item(&me_v, c, d, table_ops::Vac::FullAnalyze, "完全真空分析", cx))
+                            .item(vac_db_item(&me_v, c, d, table_ops::Vac::Freeze, "真空冻结", cx))
+                            .item(vac_db_item(&me_v, c, d, table_ops::Vac::FreezeAnalyze, "真空冻结分析", cx))
+                    }
                 })
                 .item(maint_db_item(
                     &me_m,
