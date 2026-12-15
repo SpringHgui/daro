@@ -7,11 +7,14 @@
 use crate::backend::Target;
 use crate::mock::DbKind;
 
-/// DDL 动的是哪一类对象。目录分类下标里只有这两类有可执行的 DDL 通路。
+/// DDL 动的是哪一类对象。目录分类下标里有可执行 DDL 通路的对象。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObjKind {
     Table,
     View,
+    /// 实体化视图（仅 PostgreSQL 有该分类）：有自己的物化数据，但无逐行
+    /// DELETE / TRUNCATE 语义，只支持删除与改名。
+    MaterializedView,
 }
 
 impl ObjKind {
@@ -20,15 +23,17 @@ impl ObjKind {
         match k {
             0 => Some(ObjKind::Table),
             1 => Some(ObjKind::View),
+            2 => Some(ObjKind::MaterializedView),
             _ => None,
         }
     }
 
-    /// 文案里的名词：「删除表」/「删除视图」、「新表名」/「新视图名」。
+    /// 文案里的名词：「删除表」/「删除视图」/「删除实体化视图」、「新表名」等。
     pub fn noun(self) -> &'static str {
         match self {
             ObjKind::Table => "表",
             ObjKind::View => "视图",
+            ObjKind::MaterializedView => "实体化视图",
         }
     }
 }
@@ -55,7 +60,9 @@ impl TableOp {
     pub fn applies_to(self, kind: ObjKind) -> bool {
         match self {
             TableOp::Drop => true,
-            TableOp::Clear | TableOp::Truncate | TableOp::Rename => matches!(kind, ObjKind::Table),
+            // 实体化视图有自己的物化本体，可整块删除与改名；逐行清空 / 截断不适用。
+            TableOp::Rename => matches!(kind, ObjKind::Table | ObjKind::MaterializedView),
+            TableOp::Clear | TableOp::Truncate => matches!(kind, ObjKind::Table),
         }
     }
 
@@ -66,6 +73,7 @@ impl TableOp {
         match (self, kind) {
             (TableOp::Drop, ObjKind::Table) => "删除表",
             (TableOp::Drop, ObjKind::View) => "删除视图",
+            (TableOp::Drop, ObjKind::MaterializedView) => "删除实体化视图",
             // 清空 / 截断只在表上可达（applies_to 挡住了视图）
             (TableOp::Clear, _) => "清空表",
             (TableOp::Truncate, _) => "截断表",
@@ -79,6 +87,7 @@ impl TableOp {
             TableOp::Rename => match kind {
                 ObjKind::Table => "重命名表",
                 ObjKind::View => "重命名视图",
+                ObjKind::MaterializedView => "重命名实体化视图",
             },
             other => other.label(kind),
         }
@@ -109,7 +118,11 @@ pub fn statement(tg: &Target, op: TableOp, table: &str, new_name: &str, kind: Ob
     match (op, kind) {
         (TableOp::Drop, ObjKind::Table) => format!("DROP TABLE {name}"),
         (TableOp::Drop, ObjKind::View) => format!("DROP VIEW {name}"),
-        // 清空 / 截断只在表上可达（applies_to 挡住了视图），语句照表拼
+        // 实体化视图仅 PostgreSQL 有该分类，用专用关键字（普通 DROP VIEW 删不掉）
+        (TableOp::Drop, ObjKind::MaterializedView) => {
+            format!("DROP MATERIALIZED VIEW {name}")
+        }
+        // 清空 / 截断只在表上可达（applies_to 挡住了视图 / 实体化视图），语句照表拼
         (TableOp::Clear, _) => format!("DELETE FROM {name}"),
         // SQLite 没有 TRUNCATE：DELETE 是官方等价写法（自增计数复位需要
         // 再动 sqlite_sequence，这里不偷偷多做，行为差异写进文档）
@@ -117,6 +130,10 @@ pub fn statement(tg: &Target, op: TableOp, table: &str, new_name: &str, kind: Ob
         (TableOp::Truncate, _) => format!("TRUNCATE TABLE {name}"),
         // 改名三方言都用表的写法：MySQL 的 RENAME TABLE、PG 与 SQLite 的
         // ALTER TABLE … RENAME TO 对视图同样生效（视图在目录里就是一条名字）
+        (TableOp::Rename, ObjKind::MaterializedView) => {
+            let to = tg.quote(new_name);
+            format!("ALTER MATERIALIZED VIEW {name} RENAME TO {to}")
+        }
         (TableOp::Rename, _) => {
             let to = tg.quote(new_name);
             match tg.kind() {
@@ -234,6 +251,35 @@ mod tests {
             statement(&sqlite, TableOp::Rename, "v_a", "v_b", ObjKind::View),
             r#"ALTER TABLE "main"."v_a" RENAME TO "v_b""#
         );
+    }
+
+    #[test]
+    fn materialized_view_drop_and_rename_use_the_matview_keyword() {
+        // 实体化视图仅 PostgreSQL 有此分类：删除 / 改名走专用关键字
+        let pg = target(DbKind::PostgreSql, "shop", "crm");
+        assert_eq!(
+            statement(&pg, TableOp::Drop, "mv_orders", "", ObjKind::MaterializedView),
+            r#"DROP MATERIALIZED VIEW "crm"."mv_orders""#
+        );
+        assert_eq!(
+            statement(&pg, TableOp::Rename, "mv_orders", "mv_new", ObjKind::MaterializedView),
+            r#"ALTER MATERIALIZED VIEW "crm"."mv_orders" RENAME TO "mv_new""#
+        );
+        // 门控：删除 / 改名可达；清空 / 截断不适用（无逐行 / 复位自增语义）
+        assert!(TableOp::Drop.applies_to(ObjKind::MaterializedView));
+        assert!(TableOp::Rename.applies_to(ObjKind::MaterializedView));
+        assert!(!TableOp::Clear.applies_to(ObjKind::MaterializedView));
+        assert!(!TableOp::Truncate.applies_to(ObjKind::MaterializedView));
+        // 文案与名词跟着走
+        assert_eq!(ObjKind::from_cat(2), Some(ObjKind::MaterializedView));
+        assert_eq!(TableOp::Drop.label(ObjKind::MaterializedView), "删除实体化视图");
+        assert_eq!(
+            TableOp::Rename.fail_title(ObjKind::MaterializedView),
+            "重命名实体化视图"
+        );
+        assert!(TableOp::Drop
+            .confirm_text("mv_orders", ObjKind::MaterializedView)
+            .contains("实体化视图"));
     }
 
     #[test]

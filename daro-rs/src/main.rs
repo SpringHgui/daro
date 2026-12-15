@@ -12368,6 +12368,7 @@ impl DaroApp {
             let (title, field) = match kind {
                 table_ops::ObjKind::Table => ("重命名表", "新表名"),
                 table_ops::ObjKind::View => ("重命名视图", "新视图名"),
+                table_ops::ObjKind::MaterializedView => ("重命名实体化视图", "新名称"),
             };
             open_text_prompt(
                 me,
@@ -51483,7 +51484,7 @@ fn obj_menu(
         }));
         menu = menu
             .item(copy_object_menu_item(&me, act, "复制实体化视图", cx))
-            .item(todo_item("删除实体化视图"))
+            .item(table_ddl_item(&me, act, table_ops::TableOp::Drop, cx))
             .item(todo_item("设置权限"));
         menu = menu.separator();
         menu = menu
@@ -51563,6 +51564,10 @@ fn obj_menu(
         menu = menu
             .item(table_ddl_item(&me, act, table_ops::TableOp::Rename, cx))
             .item(todo_item("创建打开视图快捷方式..."));
+    } else if k == 2 {
+        // 实体化视图改名：仅 PostgreSQL 有该分类，走专用 DDL（table_ddl_item 里
+        // 非 PG / 只读连接自动置灰，不留假入口）
+        menu = menu.item(table_ddl_item(&me, act, table_ops::TableOp::Rename, cx));
     } else {
         menu = menu.item(todo_item("重命名"));
     }
